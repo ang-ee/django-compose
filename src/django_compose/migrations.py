@@ -51,7 +51,7 @@ from django_compose.management import require_serving_mode as require_serving_mo
 from django_compose.migration_imports import HistoricalImport as HistoricalImport
 from django_compose.migration_imports import historical_imports as historical_imports
 from django_compose.operations import IntendedDeleteModel, IntendedRemoveField
-from django_compose.provision import ProvisionRecorder
+from django_compose.provision import ProvisionRecorder, database_identity
 from django_compose.serving import Receipt, read_receipt, verified_receipt
 from django_compose.sources import SourceResolver
 
@@ -1958,21 +1958,38 @@ class _Candidate(NamedTuple):
     rows: tuple[str, ...]
 
 
+def _databases() -> dict[tuple[Any, ...], tuple[str, ...]]:
+    """Each distinct database the configured aliases reach, with its aliases, sorted.
+
+    Aliases that name one database, such as a mirror of the default one, are one database
+    here: its recorder rows are read once, and it is locked and adopted once.
+    """
+    databases: dict[tuple[Any, ...], list[str]] = {}
+    for alias in sorted(connections):
+        try:
+            identity = database_identity(connections[alias])
+        except DatabaseError as error:
+            raise CommandError(f"{_ADOPT}: cannot read database {alias!r}: {error}") from error
+        databases.setdefault(identity, []).append(alias)
+    return {identity: tuple(aliases) for identity, aliases in databases.items()}
+
+
 def _adoption_candidates(loader: MigrationLoader, labels: Sequence[str]) -> list[_Candidate]:
     """The labels to adopt, or a refusal naming every label that cannot be.
 
     A recorded row matches when it names one of the label's migration files, or a migration a
     file's ``replaces`` lists. A label without managed models has nothing to compare and is
-    left as it is.
+    left as it is. A database is adopted through the first of its aliases the router sends
+    the label to.
     """
-    rows: dict[str, dict[str, set[str]]] = {}
-    for alias in sorted(connections):
+    rows: dict[str, dict[tuple[str, ...], set[str]]] = {}
+    for aliases in _databases().values():
         try:
-            applied = MigrationRecorder(connections[alias]).applied_migrations()
+            applied = MigrationRecorder(connections[aliases[0]]).applied_migrations()
         except DatabaseError as error:
-            raise CommandError(f"{_ADOPT}: cannot read database {alias!r}: {error}") from error
+            raise CommandError(f"{_ADOPT}: cannot read database {aliases[0]!r}: {error}") from error
         for app, name in applied:
-            rows.setdefault(app, {}).setdefault(alias, set()).add(name)
+            rows.setdefault(app, {}).setdefault(aliases, set()).add(name)
     candidates = []
     refusals = []
     for label in labels:
@@ -1991,8 +2008,14 @@ def _adoption_candidates(loader: MigrationLoader, labels: Sequence[str]) -> list
             for app, name in loader.disk_migrations[label, file].replaces
             if app == label
         }
-        routed = {alias for alias in connections if any(router.allow_migrate_model(alias, m) for m in models)}
-        if stray := sorted(set(recorded) - routed):
+        routed = {
+            aliases: next(
+                (alias for alias in aliases if any(router.allow_migrate_model(alias, m) for m in models)),
+                None,
+            )
+            for aliases in recorded
+        }
+        if stray := sorted(aliases[0] for aliases, alias in routed.items() if alias is None):
             refusals.append(
                 f"{label}: database {', '.join(map(repr, stray))} records its migrations, "
                 "but the router sends it no model of it"
@@ -2000,11 +2023,13 @@ def _adoption_candidates(loader: MigrationLoader, labels: Sequence[str]) -> list
             continue
         if len(recorded) > 1:
             refusals.append(
-                f"{label}: databases {', '.join(map(repr, sorted(recorded)))} all record its migrations; "
-                "adopt it on one database at a time"
+                f"{label}: databases {', '.join(sorted(repr(aliases[0]) for aliases in recorded))} all "
+                "record its migrations; adopt it on one database at a time"
             )
             continue
-        ((alias, names),) = recorded.items()
+        ((aliases, names),) = recorded.items()
+        alias = routed[aliases]
+        assert alias is not None
         orphans = sorted(names - matching)
         if not orphans:
             continue
@@ -2063,12 +2088,14 @@ def _adopt_history(labels: Iterable[str], *, dry_run: bool = False) -> _Adoption
     candidates = _adoption_candidates(loader, selected)
     if not candidates:
         return _Adoption((), frozenset())
-    if len(aliases := sorted({candidate.alias for candidate in candidates})) > 1:
+    database = {alias: identity for identity, aliases in _databases().items() for alias in aliases}
+    if len({database[candidate.alias] for candidate in candidates}) > 1:
+        aliases = sorted({candidate.alias for candidate in candidates})
         raise CommandError(
             f"{_ADOPT}: databases {', '.join(map(repr, aliases))} each need adopting; "
             f"adopt one database at a time, naming its labels. {_NOTHING}"
         )
-    connection = connections[aliases[0]]
+    connection = connections[candidates[0].alias]
     if not connection.features.can_rollback_ddl:
         raise CommandError(
             f"{_ADOPT}: database {connection.alias!r} cannot roll back schema changes, "
@@ -2121,6 +2148,12 @@ def _adopt_history(labels: Iterable[str], *, dry_run: bool = False) -> _Adoption
             removed = _record_history(connection, directories, lambda: initials)
         except InconsistentMigrationHistory as error:
             raise CommandError(f"{_ADOPT}: {error} {_NOTHING}") from error
+        except DatabaseError as error:
+            # Such as SQLite's "database is locked" when a concurrent run holds it.
+            raise CommandError(
+                f"{_ADOPT}: cannot record the adoption on database {connection.alias!r}: {error}; "
+                f"run again. {_NOTHING}"
+            ) from error
         except FileExistsError as error:
             raise CommandError(
                 f"{_ADOPT}: {error.filename} was written by another run first; run again. {_NOTHING}"

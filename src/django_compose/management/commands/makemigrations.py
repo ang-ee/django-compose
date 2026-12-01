@@ -10,7 +10,7 @@ from django.db import connections
 
 from django_compose.management import require_serving_mode
 from django_compose.migrations import DropGuardAutodetector, _adopt_history, authoring_labels
-from django_compose.provision import advisory_lock, wait_for_database
+from django_compose.provision import advisory_lock, database_identity, wait_for_database
 
 
 class Command(NativeCommand):
@@ -50,7 +50,12 @@ class Command(NativeCommand):
         rehearsal = options["dry_run"] or options["check_changes"]
         with ExitStack() as locks:
             # One adopting and authoring run per database at a time, and none beside provision.
+            # Aliases naming one database share its lock: a second session would wait on the first.
+            databases: dict[tuple[Any, ...], str] = {}
             for alias in sorted(connections):
+                if connections[alias].vendor == "postgresql":
+                    databases.setdefault(database_identity(connections[alias]), alias)
+            for alias in databases.values():
                 locks.enter_context(advisory_lock(connections[alias], wait=False))
             adoption = _adopt_history(labels, dry_run=rehearsal)
             for line in adoption.lines:

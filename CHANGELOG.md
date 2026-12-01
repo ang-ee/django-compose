@@ -13,7 +13,8 @@
   column. On PostgreSQL the comparison includes each column's type modifiers and each
   index's and constraint's own definition (opclasses, expressions, partial and check
   conditions, `include`, deferral); other backends compare name-free shapes. A run holds
-  `provision`'s advisory lock on PostgreSQL and refuses while another run holds it. It
+  `provision`'s advisory lock once on each distinct PostgreSQL database, so aliases naming
+  one database share it, and refuses while another run holds it. It
   then authors every pending migration of the history labels without prompting. See
   [adopt](docs/migrations.md#adopt-a-database-whose-history-has-no-files) and
   [proposal 0006](docs/proposals/0006-adopt-history.md).
@@ -25,7 +26,8 @@
   adoption; its behaviour is unchanged. An adoption that fails removes only the files
   it wrote, never a file a concurrent run wrote.
 - `provision.advisory_lock(connection, *, wait=True)`: with `wait=False` a lock another
-  session holds refuses at once.
+  session holds refuses at once. `provision.database_identity(connection)` tells which
+  database an alias reaches, so aliases naming one database count once.
 - `provision.wait_for_database` names the database it waits for and no longer prefixes
   its messages with `provision:`, since `makemigrations --wait-db` shares it.
 - **Upgrade impact:** none for existing commands. `makemigrations` without `--adopt`

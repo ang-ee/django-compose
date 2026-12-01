@@ -1053,3 +1053,90 @@ def test_lost_files_a_dependent_still_needs_are_a_named_refusal(host: Host) -> N
         "adopted catalog on database 'default'" in output and "adopted shelf on database 'default'" in output
     )
     assert "ROWS ['0001_adopted'] ['0001_adopted']" in output, output
+
+
+def test_two_aliases_on_one_database_adopt_and_author_once(tmp_path: Path, backend: str) -> None:
+    host = Host(tmp_path, backend)
+    try:
+        # A mirror alias names the same database: one lock, one set of rows, one adoption.
+        host.extra_settings = "DATABASES['mirror'] = dict(DATABASES['default'])\n"
+        _migrated(host)
+        host.forget_files()
+        host.app("notes", NOTES)
+        host.compose("catalog", "notes")
+        output = host.ok("adopt(verbosity=1)\nprint('ROWS', rows())\n")
+        assert "REFUSED" not in output, output
+        assert "adopted catalog on database 'default': 0001_adopted recorded as applied" in output
+        assert "ROWS ['0001_adopted']" in output
+        assert "runtime/notes/migrations/0001_initial.py" in host.history()
+    finally:
+        host.close()
+
+
+def test_a_database_another_run_holds_locked_is_a_clean_refusal(host: Host) -> None:
+    import sqlite3
+
+    _migrated(host)
+    host.forget_files()
+    holder = sqlite3.connect(host.root / "db", isolation_level=None)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        result = host.run("adopt(verbosity=1)\nprint('ROWS', rows())\n")
+    finally:
+        holder.close()
+    assert result.returncode == 0 and "Traceback" not in result.stderr, result.stdout + result.stderr
+    assert (
+        "cannot create the tables of catalog to compare them on database 'default': database is locked"
+        in (result.stdout)
+    )
+    assert host.history() == {}
+
+
+def test_a_lock_met_while_recording_is_a_clean_refusal(host: Host) -> None:
+    _migrated(host)
+    host.forget_files()
+    output = host.ok(
+        "from unittest.mock import patch\n"
+        "from django.db import OperationalError\n"
+        "locked = OperationalError('database is locked')\n"
+        "with patch.object(MigrationRecorder, 'record_unapplied', side_effect=locked):\n"
+        "    adopt(verbosity=1)\n"
+        "print('ROWS', rows())\n"
+    )
+    assert (
+        "cannot record the adoption on database 'default': database is locked; run again. "
+        "Nothing was written or recorded."
+    ) in output, output
+    assert "ROWS ['0001_initial', '0002_item_note']" in output
+    assert host.history() == {}
+
+
+SPLIT_ROUTER = """\
+class Router:
+    def allow_migrate(self, db, app_label, **hints):
+        return {"catalog": "default", "notes": "mirror"}.get(app_label, db) == db
+"""
+
+
+def test_labels_routed_to_two_aliases_of_one_database_are_adopted_together(host: Host) -> None:
+    (host.root / "routing.py").write_text(SPLIT_ROUTER)
+    host.extra_settings = (
+        "DATABASES['mirror'] = dict(DATABASES['default'])\nDATABASE_ROUTERS = ['routing.Router']\n"
+    )
+    host.app("catalog", CATALOG)
+    host.app("notes", NOTES)
+    host.compose("catalog", "notes")
+    host.ok(
+        "make(interactive=False, verbosity=0)\n"
+        "# One database: each label is migrated through the alias it is routed to.\n"
+        "for label, alias in (('catalog', 'default'), ('notes', 'mirror')):\n"
+        "    call_command('migrate', label, database=alias, interactive=False, verbosity=0)\n"
+    )
+    host.forget_files("catalog")
+    host.forget_files("notes")
+    output = host.ok("adopt(verbosity=1)\nprint('ROWS', rows(), rows('notes'))\n")
+    assert "REFUSED" not in output, output
+    assert (
+        "adopted catalog on database 'default'" in output and "adopted notes on database 'default'" in output
+    )
+    assert "ROWS ['0001_adopted'] ['0001_adopted']" in output

@@ -72,9 +72,12 @@ label without managed models has nothing to compare and is left as it is.
 
 ## Concurrency
 
-A run holds the advisory lock `provision` takes on each PostgreSQL database, without
-waiting: a concurrent run or provision refuses at once. On other backends a file another
-run wrote first refuses the later run, and a failed run removes only the files it wrote.
+A run holds the advisory lock `provision` takes, without waiting, once on each distinct
+PostgreSQL database: a concurrent run or provision refuses at once. Aliases naming one
+database share that lock, since a second session of the same run would otherwise wait on
+the first, and they share one reading of its recorder rows. On other backends a file
+another run wrote first, or a database another run holds locked, refuses the later run,
+and a failed run removes only the files it wrote.
 
 ## Compatibility
 

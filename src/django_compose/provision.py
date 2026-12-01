@@ -11,6 +11,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any, cast
 
 from django.apps import apps
@@ -177,6 +178,26 @@ class ProvisionContext:
         call_command(
             command, *args, stdout=self.stdout, stderr=self.stderr, verbosity=self.verbosity, **options
         )
+
+
+def database_identity(connection: BaseDatabaseWrapper) -> tuple[Any, ...]:
+    """The database ``connection`` reaches, so that aliases naming one database count once.
+
+    PostgreSQL answers with the database's name and its cluster's system identifier, SQLite
+    with its resolved file, and another backend with its settings' host, port and name; an
+    in-memory SQLite database is its alias's own.
+    """
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT current_database(), system_identifier FROM pg_control_system()")
+            return ("postgresql", *cursor.fetchone())
+    settings = connection.settings_dict
+    name = str(settings["NAME"])
+    if connection.vendor == "sqlite":
+        if name == ":memory:" or name.startswith("file:"):
+            return ("sqlite", connection.alias, name)
+        return ("sqlite", str(Path(name).resolve()))
+    return (connection.vendor, settings.get("HOST"), settings.get("PORT"), name)
 
 
 @contextmanager

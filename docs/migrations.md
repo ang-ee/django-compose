@@ -216,10 +216,12 @@ Other refusals name their remedy:
   build error such as a missing extension type or a lock that does not come within ten
   seconds.
 
-An adoption interrupted after writing its file resumes on the next run. On PostgreSQL a
-run holds the advisory lock `provision` takes, and refuses at once while another run or a
-provision holds it; on SQLite, a file another run wrote first is a refusal to run again,
-and the files of the run that wrote first are kept.
+An adoption interrupted after writing its file resumes on the next run. Aliases that
+name one database, such as a mirror of the default one, count as one database. On
+PostgreSQL a run holds the advisory lock `provision` takes, once on each distinct database,
+and refuses at once while another run or a provision holds it; on SQLite, a file another
+run wrote first, or a database another run holds locked, is a refusal to run again, and
+the files of the run that wrote first are kept.
 
 The adoption needs `CREATE` on the database's schema and briefly locks the tables its
 foreign keys reference. Run it while the host's services are stopped, as the authoring

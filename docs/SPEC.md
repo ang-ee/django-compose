@@ -508,10 +508,13 @@ history does not create. A build error, such as a missing extension type or a lo
 times out, refuses naming it. On a match the label's migrations are recorded as applied
 and its other rows removed, in one transaction with the file rollback history reset uses,
 which removes only the files that run wrote; on a difference the refusal lists each one
-and nothing is written or recorded. With no candidate it writes nothing. A run holds the
-advisory lock `provision` takes on every PostgreSQL database, and refuses at once while
-another run or a provision holds it; on SQLite a file another run wrote first is a
-refusal to run again. Lost files of a label that another label's files still depend on,
+and nothing is written or recorded. With no candidate it writes nothing. Aliases that
+name one database, as `provision.database_identity` tells (PostgreSQL's database name and
+cluster system identifier, SQLite's resolved file, otherwise host, port and name), count
+as one database: its rows are read once and it is locked and adopted once. A run holds
+the advisory lock `provision` takes, once on each distinct PostgreSQL database, and
+refuses at once while another run or a provision holds it; on SQLite a file another run
+wrote first, or a database another run holds locked, is a refusal to run again. Lost files of a label that another label's files still depend on,
 and an initial migration that needs another label's unwritten change, are refused naming
 the remedy, including the case of an app that extends the adopted label's models.
 `--dry-run` reports what it would adopt and leaves those labels' initial migrations out of
