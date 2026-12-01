@@ -205,7 +205,10 @@ def advisory_lock(connection: BaseDatabaseWrapper) -> Iterator[None]:
 
 
 def wait_for_database(command: BaseCommand, seconds: int, *, using: str = "default") -> None:
-    """Retry native connection establishment, retaining the final diagnostic."""
+    """Retry native connection establishment, retaining the final diagnostic.
+
+    Shared by the commands that wait, so its messages name the database, not a command.
+    """
     connection = connections[using]
     last_error: OperationalError | None = None
     for attempt in range(1, max(seconds, 1) + 1):
@@ -218,11 +221,9 @@ def wait_for_database(command: BaseCommand, seconds: int, *, using: str = "defau
             connection.close()
             return
         if attempt < seconds:
-            command.stdout.write(f"provision: waiting for database ({attempt}/{seconds})...")
+            command.stdout.write(f"waiting for database {using!r} ({attempt}/{seconds})...")
             time.sleep(1)
-    raise CommandError(
-        f"provision: database {using!r} did not accept connections within {seconds}s: {last_error}"
-    )
+    raise CommandError(f"database {using!r} did not accept connections within {seconds}s: {last_error}")
 
 
 def require_provisioned(using: str = "default", timeout: float = 0) -> None:

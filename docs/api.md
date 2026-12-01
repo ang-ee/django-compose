@@ -23,7 +23,7 @@ The launcher exposes these Django management commands:
 | Command | Purpose | Guide |
 | --- | --- | --- |
 | `compose` | Generate output; `--check` verifies output/history without writes; `--if-stale` skips a current build | [Lifecycle](SPEC.md#setup-lifecycle) |
-| `makemigrations`, `migrate` | Author and apply ordinary Django migrations; the [drop guard](SPEC.md#drop-guard) refuses an autodetected drop of stored data, and at `migrate` a drop in the project's own history that would lose stored data or a table another model owns, or that it cannot prove safe | [Migrations](migrations.md) |
+| `makemigrations`, `migrate` | Author and apply ordinary Django migrations; the [drop guard](SPEC.md#drop-guard) refuses an autodetected drop of stored data, and at `migrate` a drop in the project's own history that would lose stored data or a table another model owns, or that it cannot prove safe. `makemigrations --adopt` first adopts a database whose history the files lack; `--wait-db SECONDS` waits for every database | [Migrations](migrations.md), [adopt](migrations.md#adopt-a-database-whose-history-has-no-files) |
 | `runserver` | Compose before Django's development-server reloads | [Development](configuration.md#serve-the-project) |
 | `provision` | Apply migrations and app preparation hooks; `--check` verifies readiness | [Provisioning](provisioning.md) |
 | `check_migrations` | Compare models/history; `--imports` audits retained Python dependencies | [History checks](migrations.md#disable-delete-or-uninstall) |
@@ -137,7 +137,8 @@ project startup normally delegates verification to `configure`.
   ordinary projects use `configure` to keep input ordering in one place.
 - `migrations.check_native_history(apps, *, labels)` compares effective native
   state without database access; `migrations.history_labels()` reads retained
-  receipt labels. Projects author schema/data work through Django's native history.
+  receipt labels, and `migrations.authoring_labels()` the ones a host authors and
+  adopts. Projects author schema/data work through Django's native history.
 - `operations.IntendedRemoveField` and `operations.IntendedDeleteModel` declare a
   drop of stored data that a migration intends, such as after a `RunPython` move;
   see [intended drops](migrations.md#declare-an-intended-drop).

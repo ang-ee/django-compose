@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.0.dev15
+
+- Add `makemigrations --adopt`, for a host that authors its own history on every run.
+  It first adopts each history label whose database records migrations none of its
+  files hold. It writes the label's initial migration, `0001_adopted`, when it has no
+  files, or keeps files that hold only plain schema operations. It then builds the
+  state those migrations reach beside the real tables, in a transaction it always
+  rolls back, and compares the two through Django's introspection. On a match it
+  records the label's migrations as applied and removes its other rows, naming them. On
+  a difference it writes and records nothing and lists each difference by table and
+  column. It then authors every pending migration of the history labels without
+  prompting. See [adopt](docs/migrations.md#adopt-a-database-whose-history-has-no-files)
+  and [proposal 0006](docs/proposals/0006-adopt-history.md).
+- Add `makemigrations --wait-db SECONDS`, which waits for every configured database
+  to accept connections first.
+- Add `migrations.authoring_labels()`: the history labels a host authors and adopts,
+  less history-only labels and labels whose migrations `MIGRATION_MODULES` switches off.
+- `reset_migration_history` writes and records through the same helper as an
+  adoption; its behaviour is unchanged.
+- `provision.wait_for_database` names the database it waits for and no longer prefixes
+  its messages with `provision:`, since `makemigrations --wait-db` shares it.
+- **Upgrade impact:** none for existing commands. `makemigrations` without `--adopt`
+  still writes no recorder rows; with it, recorder rows are written only after a proven
+  match, and nothing is written when no label needs adopting.
+
 ## 0.1.0.dev14
 
 - Apply the [drop guard](docs/SPEC.md#drop-guard) when `migrate` runs, and so in

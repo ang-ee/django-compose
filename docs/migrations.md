@@ -28,6 +28,14 @@ agreement. It needs authored migrations before
 it can pass on a new project. It does not prove that every deployment database
 has applied its migrations. `check_migrations` runs just the native-history comparison.
 
+A development or disposable host that authors its own history on every run uses
+`python manage.py makemigrations --adopt --no-header --wait-db 60` before `provision`.
+It writes every pending migration of the project's history labels without prompting,
+after [adopting](#adopt-a-database-whose-history-has-no-files) a database whose history
+the files lack. Review and commit what it wrote, as for any authored migration. Its
+indexes are built as Django builds them, not concurrently, so a large table is locked
+while its index builds.
+
 Keep `DJANGO_COMPOSE_MODE` unset for migration commands. The
 [project launcher](configuration.md#managepy) selects composition mode in the
 separate `compose` process; migration commands refuse that mode before settings
@@ -145,8 +153,54 @@ Django owns `--check`, `--dry-run`, `--empty`, `--merge` and `--update`, migrati
 serialization and destinations. Authoring uses the drop guard and can read
 eligible databases. Native command failure semantics apply;
 there is no separate multi-phase authoring rollback journal. Authoring and compose
-do not write migration recorder rows. `compose --check` compares native state
-without querying a deployment database.
+do not write migration recorder rows, except an adoption, which records a label's
+history only after proving it matches the database. `compose --check` compares native
+state without querying a deployment database.
+
+## Adopt a database whose history has no files
+
+A database can outlive its history: the generated runtime was rebuilt without its
+migration files, a checkout lost untracked ones, or the database came from another
+project. Its recorder still lists the old migrations. Native `makemigrations` would
+write a new `0001_initial` that `migrate` then fails to apply over existing tables, or
+that an old row of the same name passes as applied without any check, and
+`migrate --fake-initial` only checks that the initial's table and column names exist.
+
+`makemigrations --adopt` first adopts each such label, then authors as usual. A
+label is adopted when its database records rows none of its files hold, by name or
+through a squash's `replaces`. Without files it gets an initial migration named
+`0001_adopted`; with files, they must hold only plain schema operations, since the
+effect of `RunPython`, `RunSQL`, `SeparateDatabaseAndState`, an intended drop or a
+custom operation cannot be read back, and those are refused by name: migrate such a
+label by hand. The state those migrations reach is created beside the real tables
+under reference names, in a transaction that is always rolled back, and compared with
+them through Django's introspection: tables, columns, types and sizes, nullability,
+collations, comments, database defaults, primary keys, foreign keys with their
+database `on_delete`, unique, check and index shapes, and each explicit index and
+constraint name. On a match the label's migrations are recorded as applied and its
+other rows removed, listed in the output. On a difference nothing is written or
+recorded:
+
+```text
+makemigrations --adopt: database 'default' differs from the migrations of catalog:
+  catalog_item.rank: null_ok False, expected True
+  catalog_item.title: display_size 40, expected 50
+```
+
+Migrate or restore the database to the shape of those migrations, restore the label's
+committed files, or point the host at a database without that history. The comparison
+does not see Python-only field facts, check or partial conditions, expression terms,
+implicit names, rows or sequences, and never reports a table the history does not
+create. A label without managed models has nothing to compare and keeps its rows.
+Other refusals name their remedy: rows no file holds beside rows that match (restore
+the files, or remove the rows explicitly), rows on a database the router does not send
+the label to, history on more than one database, and a backend that cannot roll back
+DDL. An adoption interrupted after writing its file resumes on the next run.
+
+The adoption needs `CREATE` on the database's schema and briefly locks the tables its
+foreign keys reference. Run it while the host's services are stopped, as the authoring
+job of a host's start-up chain does. `--dry-run` reports what it would adopt, and
+`--check` exits 1 while an adoption is pending.
 
 ## Upgrade from the removed prerelease protocol
 
