@@ -9,6 +9,7 @@ import re
 import stat
 import string
 import sys
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from enum import Enum
@@ -22,9 +23,10 @@ from django.core.exceptions import ImproperlyConfigured
 from django.core.management.base import CommandError
 from django.db import DEFAULT_DB_ALIAS, DatabaseError, connections, router, transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
-from django.db.backends.utils import split_identifier
+from django.db.backends.utils import names_digest, split_identifier
 from django.db.migrations import Migration
 from django.db.migrations.autodetector import MigrationAutodetector
+from django.db.migrations.exceptions import InconsistentMigrationHistory, NodeNotFoundError
 from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.graph import MigrationGraph
 from django.db.migrations.loader import MigrationLoader
@@ -34,6 +36,7 @@ from django.db.migrations.operations.base import Operation
 from django.db.migrations.operations.fields import AddField, AlterField, RemoveField, RenameField
 from django.db.migrations.operations.models import AlterModelTable, CreateModel, DeleteModel, RenameModel
 from django.db.migrations.operations.special import RunPython, RunSQL, SeparateDatabaseAndState
+from django.db.migrations.questioner import MigrationQuestioner
 from django.db.migrations.recorder import MigrationRecorder
 from django.db.migrations.state import ProjectState
 from django.db.migrations.utils import field_is_referenced, get_references
@@ -48,7 +51,7 @@ from django_compose.management import require_serving_mode as require_serving_mo
 from django_compose.migration_imports import HistoricalImport as HistoricalImport
 from django_compose.migration_imports import historical_imports as historical_imports
 from django_compose.operations import IntendedDeleteModel, IntendedRemoveField
-from django_compose.provision import ProvisionRecorder
+from django_compose.provision import ProvisionRecorder, database_identity
 from django_compose.serving import Receipt, read_receipt, verified_receipt
 from django_compose.sources import SourceResolver
 
@@ -144,6 +147,20 @@ def history_labels() -> tuple[str, ...]:
     if receipt is None:
         raise CommandError("Migration authoring requires a receipt; run compose first")
     return tuple(receipt.HISTORY_LABELS)
+
+
+def authoring_labels() -> tuple[str, ...]:
+    """The history labels a host authors and adopts, sorted.
+
+    The build record's history labels, less the history-only labels of deselected apps,
+    whose history is retained as it is, and less the labels whose ``MIGRATION_MODULES``
+    entry is ``None``, for which Django keeps no history.
+    """
+    return tuple(
+        label
+        for label in sorted(set(history_labels()) - history_only_labels())
+        if MigrationLoader.migrations_module(label)[0] is not None
+    )
 
 
 def _own(operation: Operation) -> Operation:
@@ -1816,17 +1833,11 @@ def reset_migration_history(
     directories = {label: _directory(label) for label in labels}
     if len({path.resolve() for path in directories.values()}) != len(directories):
         raise RuntimeError("history reset requires distinct native migration packages")
-    baseline = {path for directory in directories.values() for path in directory.glob("*.py")}
-    original = {
-        path: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
-        for label, name in loader.disk_migrations
-        if label in directories
-        for path in (directories[label] / f"{name}.py",)
-    }
-    try:
-        for path in original:
-            path.unlink()
-        _forget_history(labels)
+    replaced = [
+        directories[label] / f"{name}.py" for label, name in loader.disk_migrations if label in directories
+    ]
+
+    def initials() -> list[Migration]:
         fresh_loader = MigrationLoader(None, ignore_no_migrations=True)
         fresh_before, fresh_after = effective_states(fresh_loader, global_apps)
         for key, model in after.models.items():
@@ -1835,33 +1846,671 @@ def reset_migration_history(
         changes = MigrationAutodetector(fresh_before, fresh_after).changes(
             graph=fresh_loader.graph, trim_to_apps=set(labels), convert_apps=set(labels)
         )
-        for migrations in changes.values():
-            for migration in migrations:
-                writer = MigrationWriter(migration, include_header=False)
-                atomic_write(Path(writer.path), writer.as_string().encode(), exclusive=True)
+        return [migration for migrations in changes.values() for migration in migrations]
+
+    _record_history(connection, directories, initials, replacing=replaced, exact=True)
+    count = MigrationRecorder(connection).migration_qs.filter(app__in=labels).count()
+    return labels, len(replaced), count
+
+
+def _record_history(
+    connection: BaseDatabaseWrapper,
+    directories: Mapping[str, Path],
+    author: Callable[[], Iterable[Migration]],
+    *,
+    replacing: Iterable[Path] = (),
+    exact: bool = False,
+) -> list[tuple[str, str]]:
+    """Replace the history of ``directories``' labels and record it as applied, all or nothing.
+
+    Remove the ``replacing`` files, write the migrations ``author`` then returns, each only where
+    no file of its name exists, record exactly the labels' migration nodes as applied on
+    ``connection`` and remove the labels' other rows there, in one transaction that ends with
+    Django's consistency check. On any failure every replaced file is restored with its bytes
+    and permissions, and the files this call wrote are removed. With ``exact``, as for history
+    reset, every other file that appeared in the packages meanwhile is removed too, restoring
+    them exactly; without it a file another process wrote there is never removed. Return the
+    removed rows, sorted.
+    """
+    labels = set(directories)
+    baseline = {path for directory in directories.values() for path in directory.glob("*.py")}
+    original = {path: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) for path in replacing}
+    written: list[Path] = []
+    try:
+        for path in original:
+            path.unlink()
+        _forget_history(labels)
+        for migration in author():
+            writer = MigrationWriter(migration, include_header=False)
+            path = Path(writer.path)
+            # As native makemigrations does, a package it writes into is a package.
+            for target, content in ((path.parent / "__init__.py", b""), (path, writer.as_string().encode())):
+                if target.name == "__init__.py" and target.exists():
+                    continue
+                atomic_write(target, content, exclusive=True)
+                written.append(target)
         _forget_history(labels)
         fresh = MigrationExecutor(connection).loader
         nodes = {key for key in fresh.graph.nodes if key[0] in labels}
         recorder = MigrationRecorder(connection)
-        with transaction.atomic(using=database):
+        with transaction.atomic(using=connection.alias):
             applied = set(recorder.applied_migrations())
             for label, name in sorted(nodes - applied):
                 recorder.record_applied(label, name)
-            for label, name in sorted(applied - nodes):
-                if label in labels:
-                    recorder.record_unapplied(label, name)
+            removed = sorted(key for key in applied - nodes if key[0] in labels)
+            for label, name in removed:
+                recorder.record_unapplied(label, name)
             fresh.check_consistent_history(connection)
-            count = recorder.migration_qs.filter(app__in=labels).count()
     except BaseException:
-        for directory in directories.values():
-            for path in directory.glob("*.py"):
-                if path not in baseline:
-                    path.unlink()
+        if exact:
+            written.extend(
+                path
+                for directory in directories.values()
+                for path in directory.glob("*.py")
+                if path not in baseline
+            )
+        for path in reversed(written):
+            path.unlink(missing_ok=True)
         for path, (content, mode) in original.items():
             atomic_write(path, content, mode=mode)
         _forget_history(labels)
         raise
-    return labels, len(original), count
+    return removed
+
+
+# The plain schema operations whose effect the adoption comparison reads back, by exact class:
+# a subclass, such as IntendedRemoveField, or any custom operation is not one of them.
+_SCHEMA_OPERATIONS: Final = frozenset(
+    {
+        model_operations.CreateModel,
+        model_operations.DeleteModel,
+        model_operations.RenameModel,
+        model_operations.AlterModelTable,
+        model_operations.AlterModelTableComment,
+        model_operations.AlterUniqueTogether,
+        model_operations.AlterIndexTogether,
+        model_operations.AlterOrderWithRespectTo,
+        model_operations.AlterModelOptions,
+        model_operations.AlterModelManagers,
+        model_operations.AddIndex,
+        model_operations.RemoveIndex,
+        model_operations.RenameIndex,
+        model_operations.AddConstraint,
+        model_operations.RemoveConstraint,
+        model_operations.AlterConstraint,
+        field_operations.AddField,
+        field_operations.RemoveField,
+        field_operations.AlterField,
+        field_operations.RenameField,
+    }
+)
+_AUTO_FIELDS: Final = frozenset({"AutoField", "BigAutoField", "SmallAutoField"})
+_ADOPT = "makemigrations --adopt"
+_NOTHING = "Nothing was written or recorded."
+
+
+class _Candidate(NamedTuple):
+    """A label whose database records history that none of its migration files hold."""
+
+    label: str
+    alias: str
+    files: tuple[str, ...]
+    rows: tuple[str, ...]
+
+
+def _databases() -> dict[tuple[Any, ...], tuple[str, ...]]:
+    """Each distinct database the configured aliases reach, with its aliases, sorted.
+
+    Aliases that name one database, such as a mirror of the default one, are one database
+    here: its recorder rows are read once, and it is locked and adopted once.
+    """
+    databases: dict[tuple[Any, ...], list[str]] = {}
+    for alias in sorted(connections):
+        try:
+            identity = database_identity(connections[alias])
+        except DatabaseError as error:
+            raise CommandError(f"{_ADOPT}: cannot read database {alias!r}: {error}") from error
+        databases.setdefault(identity, []).append(alias)
+    return {identity: tuple(aliases) for identity, aliases in databases.items()}
+
+
+def _adoption_candidates(loader: MigrationLoader, labels: Sequence[str]) -> list[_Candidate]:
+    """The labels to adopt, or a refusal naming every label that cannot be.
+
+    A recorded row matches when it names one of the label's migration files, or a migration a
+    file's ``replaces`` lists. A label without managed models has nothing to compare and is
+    left as it is. A database is adopted through the first of its aliases the router sends
+    the label to.
+    """
+    rows: dict[str, dict[tuple[str, ...], set[str]]] = {}
+    for aliases in _databases().values():
+        try:
+            applied = MigrationRecorder(connections[aliases[0]]).applied_migrations()
+        except DatabaseError as error:
+            raise CommandError(f"{_ADOPT}: cannot read database {aliases[0]!r}: {error}") from error
+        for app, name in applied:
+            rows.setdefault(app, {}).setdefault(aliases, set()).add(name)
+    candidates = []
+    refusals = []
+    for label in labels:
+        recorded = rows.get(label)
+        models = [
+            model
+            for model in global_apps.get_app_config(label).get_models()
+            if model._meta.managed and not model._meta.proxy
+        ]
+        if not recorded or not models:
+            continue
+        files = sorted(name for app, name in loader.disk_migrations if app == label)
+        matching = set(files) | {
+            name
+            for file in files
+            for app, name in loader.disk_migrations[label, file].replaces
+            if app == label
+        }
+        routed = {
+            aliases: next(
+                (alias for alias in aliases if any(router.allow_migrate_model(alias, m) for m in models)),
+                None,
+            )
+            for aliases in recorded
+        }
+        if stray := sorted(aliases[0] for aliases, alias in routed.items() if alias is None):
+            refusals.append(
+                f"{label}: database {', '.join(map(repr, stray))} records its migrations, "
+                "but the router sends it no model of it"
+            )
+            continue
+        if len(recorded) > 1:
+            refusals.append(
+                f"{label}: databases {', '.join(sorted(repr(aliases[0]) for aliases in recorded))} all "
+                "record its migrations; adopt it on one database at a time"
+            )
+            continue
+        ((aliases, names),) = recorded.items()
+        alias = routed[aliases]
+        assert alias is not None
+        orphans = sorted(names - matching)
+        if not orphans:
+            continue
+        if len(orphans) < len(names):
+            refusals.append(
+                f"{label}: database {alias!r} records {', '.join(orphans)}, which no migration file of it "
+                "holds; restore those files, or remove those rows explicitly"
+            )
+            continue
+        unreadable = [
+            f"{label}.{file}: {type(operation).__name__}"
+            for file in files
+            for operation in loader.disk_migrations[label, file].operations
+            if type(operation) not in _SCHEMA_OPERATIONS
+        ]
+        if unreadable:
+            refusals.append(
+                f"{', '.join(unreadable)} cannot be read back from the database; migrate {label} by hand"
+            )
+            continue
+        candidates.append(_Candidate(label, alias, tuple(files), tuple(orphans)))
+    if refusals:
+        raise CommandError(f"{_ADOPT}: cannot adopt:\n  " + "\n  ".join(refusals) + f"\n{_NOTHING}")
+    return candidates
+
+
+class _Adoption(NamedTuple):
+    """What an adoption did, or would do under ``dry_run``: a report line per adopted label,
+    and the labels whose initial migration it writes."""
+
+    lines: tuple[str, ...]
+    initial: frozenset[str]
+
+
+def _adopt_history(labels: Iterable[str], *, dry_run: bool = False) -> _Adoption:
+    """Adopt each authoring label whose database records history none of its files hold.
+
+    A label without files gets its initial migration, named ``adopted`` and written as native
+    ``makemigrations`` writes it; a label whose files hold only plain schema operations keeps
+    them. Either way the state those migrations reach is created beside the real tables under
+    reference names, inside a transaction that is always rolled back, and both sides are read
+    through the backend's introspection. On a match the label's migrations are recorded as
+    applied and its other rows removed, in one transaction with file rollback; on a difference
+    nothing is written or recorded, and the refusal lists every difference.
+    """
+    selected = sorted(set(labels) & set(authoring_labels()))
+    try:
+        loader = MigrationLoader(None, ignore_no_migrations=True)
+    except NodeNotFoundError as error:
+        missing, dependent = error.node[0], getattr(error.origin, "app_label", error.origin)
+        raise CommandError(
+            f"{_ADOPT}: {error}. The migration files of {missing} are gone while {dependent} still "
+            f"depends on them: restore the files of {missing}, or remove those of {dependent} too so "
+            f"that both are adopted. {_NOTHING}"
+        ) from error
+    candidates = _adoption_candidates(loader, selected)
+    if not candidates:
+        return _Adoption((), frozenset())
+    database = {alias: identity for identity, aliases in _databases().items() for alias in aliases}
+    if len({database[candidate.alias] for candidate in candidates}) > 1:
+        aliases = sorted({candidate.alias for candidate in candidates})
+        raise CommandError(
+            f"{_ADOPT}: databases {', '.join(map(repr, aliases))} each need adopting; "
+            f"adopt one database at a time, naming its labels. {_NOTHING}"
+        )
+    connection = connections[candidates[0].alias]
+    if not connection.features.can_rollback_ddl:
+        raise CommandError(
+            f"{_ADOPT}: database {connection.alias!r} cannot roll back schema changes, "
+            f"so its tables cannot be compared. {_NOTHING}"
+        )
+    if connection.in_atomic_block:
+        raise CommandError(f"{_ADOPT}: requires an independent autocommit connection. {_NOTHING}")
+    adopted = {candidate.label for candidate in candidates}
+    new = frozenset(candidate.label for candidate in candidates if not candidate.files)
+    before, after = effective_states(loader, global_apps)
+    initials: list[Migration] = []
+    if new:
+        # The autodetector consumes the indexes and constraints of the state it is given.
+        detector = MigrationAutodetector(
+            before.clone(), after.clone(), MigrationQuestioner(specified_apps=set(new))
+        )
+        changes = detector.changes(
+            graph=loader.graph,
+            trim_to_apps=set(new),
+            convert_apps=set(new),
+            # Not 0001_initial: an old row of that name would read as this migration applied,
+            # and an adoption interrupted after writing it could not be told apart and resumed.
+            migration_name="adopted",
+        )
+        if needed := sorted(set(changes) - new):
+            raise CommandError(_needed(new, needed))
+        initials = [migration for label in sorted(changes) for migration in changes[label]]
+    # The state the adopted labels' migrations reach: the new initials reach the composed models.
+    models = {key: model.clone() for key, model in before.models.items() if key[0] not in new}
+    models.update({key: model.clone() for key, model in after.models.items() if key[0] in new})
+    state = ProjectState(models, real_apps=before.real_apps)
+    if differences := _differences(connection, state, adopted):
+        raise CommandError(
+            f"{_ADOPT}: database {connection.alias!r} differs from the migrations of "
+            f"{', '.join(sorted(adopted))}:\n  " + "\n  ".join(differences) + "\n"
+            "Migrate or restore the database to the shape of those migrations, restore the labels' "
+            "committed migration files, or point the host at a database without their history. " + _NOTHING
+        )
+    recorded = {
+        candidate.label: candidate.files
+        or tuple(migration.name for migration in initials if migration.app_label == candidate.label)
+        for candidate in candidates
+    }
+    removed: list[tuple[str, str]] = [
+        (candidate.label, row) for candidate in candidates for row in candidate.rows
+    ]
+    if not dry_run:
+        directories = {label: _directory(label, missing=True) for label in sorted(adopted)}
+        try:
+            removed = _record_history(connection, directories, lambda: initials)
+        except InconsistentMigrationHistory as error:
+            raise CommandError(f"{_ADOPT}: {error} {_NOTHING}") from error
+        except DatabaseError as error:
+            # Such as SQLite's "database is locked" when a concurrent run holds it.
+            raise CommandError(
+                f"{_ADOPT}: cannot record the adoption on database {connection.alias!r}: {error}; "
+                f"run again. {_NOTHING}"
+            ) from error
+        except FileExistsError as error:
+            raise CommandError(
+                f"{_ADOPT}: {error.filename} was written by another run first; run again. {_NOTHING}"
+            ) from error
+    verb = "would adopt" if dry_run else "adopted"
+    return _Adoption(
+        tuple(
+            f"{verb} {candidate.label} on database {connection.alias!r}: "
+            f"{', '.join(recorded[candidate.label])} recorded as applied; rows removed: "
+            + (", ".join(name for label, name in removed if label == candidate.label) or "none")
+            for candidate in candidates
+        ),
+        new,
+    )
+
+
+def _needed(new: frozenset[str], needed: Sequence[str]) -> str:
+    """The refusal for initial migrations of ``new`` labels that need ``needed`` labels' changes.
+
+    An app that extends a model of a new label puts its fields there, which the database lacks
+    until that app's own migration exists; only taking it out lets the label be adopted first.
+    """
+    labels = {config.name: config.label for config in global_apps.get_app_configs()}
+    extending = sorted(
+        {
+            labels[app]
+            for label in new
+            for model in global_apps.get_app_config(label).get_models()
+            for _, app in vars(model).get("compose_contributed_field_origins", ())
+            if labels.get(app) in needed
+        }
+    )
+    others = [label for label in needed if label not in extending]
+    reasons = []
+    if extending:
+        reasons.append(
+            f"{', '.join(extending)} extends models of {', '.join(sorted(new))}, whose database has no "
+            f"storage for what it adds yet: take {', '.join(extending)} out of the composition, run "
+            "again so that they are adopted, then add it back"
+        )
+    if others:
+        reasons.append(
+            f"the initial migrations of {', '.join(sorted(new))} also need unwritten changes to "
+            f"{', '.join(others)}: write and apply those first"
+        )
+    return f"{_ADOPT}: {'; '.join(reasons)}. {_NOTHING}"
+
+
+def _reference_name(name: str, limit: int | None) -> str:
+    """A deterministic reference name for storage named ``name``, within ``limit``.
+
+    It keeps the end of ``name``, where Django's introspection reads an index's kind.
+    """
+    prefix = f"ca{names_digest(name, length=8)}_"
+    return prefix + (name if limit is None else name[max(0, len(name) - (limit - len(prefix))) :])
+
+
+def _reference_copy(item: Any, limit: int | None) -> Any:
+    clone = item.clone()
+    clone.name = _reference_name(item.name, limit)
+    return clone
+
+
+class _Table(NamedTuple):
+    """What a backend's introspection reports of one table, with reference names mapped back."""
+
+    info: dict[str, Any]
+    columns: dict[str, dict[str, Any]]
+    primary_key: tuple[str, ...]
+    relations: dict[str, tuple[Any, ...]]
+    shapes: Counter[tuple[Any, ...]]
+    names: frozenset[str]
+    # PostgreSQL only: each column's type with its modifiers, and each index and constraint
+    # definition without its own name.
+    types: dict[str, str]
+    definitions: Counter[str]
+
+
+def _differences(connection: BaseDatabaseWrapper, state: ProjectState, labels: set[str]) -> list[str]:
+    """Each difference between the database and the tables ``state`` gives ``labels``, sorted.
+
+    The labels' tables are created under reference names for every explicit storage name,
+    inside a transaction that is always rolled back, and both sides are read through the
+    backend's introspection; objects are paired through the model.
+    """
+    limit = connection.ops.max_name_length()
+    reference = ProjectState(
+        {key: model.clone() for key, model in state.models.items()}, real_apps=state.real_apps
+    )
+    real_apps = state.apps
+    keys = []
+    explicit: dict[str, tuple[str, ...]] = {}
+    for key in sorted(state.models):
+        model = real_apps.get_model(*key)
+        if key[0] not in labels or model._meta.proxy or not model._meta.managed:
+            continue
+        if split_identifier(model._meta.db_table)[0]:
+            raise CommandError(
+                f"{_ADOPT}: {model._meta.label} names its table with a schema, "
+                f"{model._meta.db_table!r}; migrate {key[0]} by hand. {_NOTHING}"
+            )
+        keys.append(key)
+        explicit[model._meta.db_table] = tuple(
+            item.name if limit is None else item.name[:limit]
+            for item in (*model._meta.indexes, *model._meta.constraints)
+        )
+        options = reference.models[key].options
+        options["db_table"] = _reference_name(model._meta.db_table, limit)
+        for option in ("indexes", "constraints"):
+            options[option] = [_reference_copy(item, limit) for item in options.get(option, ())]
+        fields = reference.models[key].fields
+        for name, field in tuple(fields.items()):
+            if field.many_to_many and field.db_table:
+                clone = field.clone()
+                clone.db_table = _reference_name(field.db_table, limit)
+                fields[name] = clone
+    reference_apps = reference.apps
+    pairs = []
+    for key in keys:
+        model, twin = real_apps.get_model(*key), reference_apps.get_model(*key)
+        pairs.append((model._meta.db_table, twin._meta.db_table))
+        for field in model._meta.local_many_to_many:
+            through = field.remote_field.through
+            if through._meta.auto_created:
+                twin_field = twin._meta.get_field(field.name)
+                pairs.append((through._meta.db_table, twin_field.remote_field.through._meta.db_table))
+    back = {twin_table: table for table, twin_table in pairs}
+    # SQLite cannot disable foreign key checks inside a transaction, so it is disabled first.
+    disabled = connection.disable_constraint_checking()
+    try:
+        with transaction.atomic(using=connection.alias):
+            if connection.vendor == "postgresql":
+                with connection.cursor() as cursor:
+                    cursor.execute("SET LOCAL lock_timeout = '10s'")
+            with connection.schema_editor(atomic=False) as editor:
+                for key in keys:
+                    editor.create_model(reference_apps.get_model(*key))
+            # Read only after the editor has run its deferred statements, such as foreign keys.
+            with connection.cursor() as cursor:
+                differences = _compare(connection, cursor, pairs, back, explicit)
+            transaction.set_rollback(True, using=connection.alias)
+    except DatabaseError as error:
+        raise CommandError(
+            f"{_ADOPT}: cannot create the tables of {', '.join(sorted(labels))} to compare them "
+            f"on database {connection.alias!r}: {error}. {_NOTHING}"
+        ) from error
+    finally:
+        if disabled:
+            connection.enable_constraint_checking()
+    return differences
+
+
+def _compare(
+    connection: BaseDatabaseWrapper,
+    cursor: Any,
+    pairs: Sequence[tuple[str, str]],
+    back: Mapping[str, str],
+    explicit: Mapping[str, tuple[str, ...]],
+) -> list[str]:
+    introspection = connection.introspection
+    tables = {info.name: info for info in introspection.get_table_list(cursor)}
+    rename = _renaming(cursor, back) if connection.vendor == "postgresql" else None
+    lines = []
+    for table, twin_table in pairs:
+        if table not in tables:
+            lines.append(f"{table}: missing")
+            continue
+        actual = _table(connection, cursor, tables[table], back, rename)
+        expected = _table(connection, cursor, tables[twin_table], back, rename)
+        lines.extend(
+            f"{table}: {fact} {actual.info.get(fact)!r}, expected {expected.info.get(fact)!r}"
+            for fact in sorted(actual.info.keys() | expected.info.keys())
+            if actual.info.get(fact) != expected.info.get(fact)
+        )
+        for column in sorted(actual.columns.keys() | expected.columns.keys()):
+            have, want = actual.columns.get(column), expected.columns.get(column)
+            if have is None or want is None:
+                lines.append(f"{table}.{column}: {'missing' if have is None else 'unexpected'}")
+                continue
+            lines.extend(
+                f"{table}.{column}: {fact} {_shown(have.get(fact))}, expected {_shown(want.get(fact))}"
+                for fact in sorted(have.keys() | want.keys())
+                if have.get(fact) != want.get(fact)
+            )
+            if (have_type := actual.types.get(column)) != (want_type := expected.types.get(column)):
+                lines.append(f"{table}.{column}: type {have_type}, expected {want_type}")
+        if actual.primary_key != expected.primary_key:
+            lines.append(
+                f"{table}: primary key ({', '.join(actual.primary_key)}), "
+                f"expected ({', '.join(expected.primary_key)})"
+            )
+        for column in sorted(actual.relations.keys() | expected.relations.keys()):
+            have_relation, want_relation = actual.relations.get(column), expected.relations.get(column)
+            if have_relation != want_relation:
+                lines.append(
+                    f"{table}.{column}: foreign key {_relation(have_relation)}, "
+                    f"expected {_relation(want_relation)}"
+                )
+        if rename is not None:
+            # PostgreSQL's own definitions: conditions, expressions, opclasses, include, deferral.
+            for definition, count in sorted((expected.definitions - actual.definitions).items()):
+                lines.extend(f"{table}: {definition} missing" for _ in range(count))
+            for definition, count in sorted((actual.definitions - expected.definitions).items()):
+                lines.extend(f"{table}: {definition} unexpected" for _ in range(count))
+        else:
+            for shape, count in sorted((expected.shapes - actual.shapes).items(), key=repr):
+                lines.extend(f"{table}: {_shape(shape)} missing" for _ in range(count))
+            for shape, count in sorted((actual.shapes - expected.shapes).items(), key=repr):
+                lines.extend(f"{table}: {_shape(shape)} unexpected" for _ in range(count))
+        lines.extend(
+            f"{table}: index or constraint {name!r} missing"
+            for name in explicit.get(table, ())
+            if name not in actual.names
+        )
+    return sorted(lines)
+
+
+def _renaming(cursor: Any, back: Mapping[str, str]) -> Callable[[str], str]:
+    """Rewrite PostgreSQL's rendering of each reference table name to its real table's.
+
+    Both names are rendered as PostgreSQL renders identifiers, and a reference name is only
+    replaced where it stands as a whole identifier.
+    """
+    twins = sorted(back, key=len, reverse=True)
+    cursor.execute(
+        "SELECT quote_ident(name) FROM unnest(%s::text[]) WITH ORDINALITY AS t(name, n) ORDER BY n",
+        [[*twins, *(back[twin] for twin in twins)]],
+    )
+    quoted = [row[0] for row in cursor.fetchall()]
+    names = dict(zip(quoted[: len(twins)], quoted[len(twins) :], strict=True))
+    if not names:
+        return lambda definition: definition
+    pattern = re.compile(r'(?<![\w$"])(' + "|".join(map(re.escape, names)) + r')(?![\w$"])')
+    return lambda definition: pattern.sub(lambda match: names[match[1]], definition)
+
+
+def _definitions(
+    cursor: Any, table: str, rename: Callable[[str], str]
+) -> tuple[dict[str, str], Counter[str]]:
+    """PostgreSQL's type of each column of ``table``, with its modifiers, and the definition of
+    each index and constraint on it, without the object's own name."""
+    cursor.execute(
+        "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute "
+        "WHERE attrelid = %s::regclass AND attnum > 0 AND NOT attisdropped",
+        [table],
+    )
+    types = dict(cursor.fetchall())
+    definitions: Counter[str] = Counter()
+    cursor.execute(
+        "SELECT quote_ident(c.relname), pg_get_indexdef(i.indexrelid) FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = %s::regclass",
+        [table],
+    )
+    for own, definition in cursor.fetchall():
+        definitions[rename(definition.replace(f" INDEX {own} ON ", " INDEX ON ", 1))] += 1
+    cursor.execute(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = %s::regclass", [table]
+    )
+    for (definition,) in cursor.fetchall():
+        definitions["constraint " + rename(definition)] += 1
+    return types, definitions
+
+
+def _table(
+    connection: BaseDatabaseWrapper,
+    cursor: Any,
+    info: Any,
+    back: Mapping[str, str],
+    rename: Callable[[str], str] | None = None,
+) -> _Table:
+    introspection = connection.introspection
+    name = info.name
+    columns = {}
+    for column in introspection.get_table_description(cursor, name):
+        facts = column._asdict()
+        del facts["name"]
+        try:
+            facts["family"] = introspection.get_field_type(column.type_code, column)
+        except KeyError:
+            facts["family"] = None
+        if facts["family"] in _AUTO_FIELDS:
+            # A serial column and an identity column are the same auto field.
+            facts.pop("default", None)
+            facts.pop("is_autofield", None)
+        columns[column.name] = facts
+    relations: dict[str, tuple[Any, ...]] = {}
+    relation: tuple[Any, ...]
+    for column, relation in introspection.get_relations(cursor, name).items():
+        # Django 6.1 reports (target column, target table, database on-delete action).
+        relations[column] = (back.get(relation[1], relation[1]), relation[0], *relation[2:])
+    constraints = introspection.get_constraints(cursor, name)
+    shapes: Counter[tuple[Any, ...]] = Counter()
+    for constraint in constraints.values():
+        foreign_key = constraint.get("foreign_key")
+        if foreign_key:
+            foreign_key = (back.get(foreign_key[0], foreign_key[0]), *foreign_key[1:])
+        shapes[
+            (
+                tuple(constraint.get("columns") or ()),
+                bool(constraint.get("primary_key")),
+                bool(constraint.get("unique")),
+                foreign_key,
+                bool(constraint.get("check")),
+                bool(constraint.get("index")),
+                constraint.get("type"),
+                tuple(constraint.get("orders") or ()),
+            )
+        ] += 1
+    table_info = info._asdict()
+    del table_info["name"]
+    types, definitions = (
+        _definitions(cursor, connection.ops.quote_name(name), rename) if rename else ({}, Counter())
+    )
+    return _Table(
+        table_info,
+        columns,
+        tuple(introspection.get_primary_key_columns(cursor, name) or ()),
+        relations,
+        shapes,
+        frozenset(constraints),
+        types,
+        definitions,
+    )
+
+
+def _shown(value: Any) -> str:
+    return getattr(value, "__name__", None) or repr(value)
+
+
+def _relation(relation: tuple[Any, ...] | None) -> str:
+    if relation is None:
+        return "none"
+    table, column, *rest = relation
+    return f"{table}.{column}" + "".join(f" on delete {_shown(action)}" for action in rest if action)
+
+
+def _shape(shape: tuple[Any, ...]) -> str:
+    columns, primary_key, unique, foreign_key, check, index, kind, orders = shape
+    kinds = [
+        word
+        for word, present in (
+            ("primary key", primary_key),
+            ("unique", unique and not primary_key),
+            ("check", check),
+            ("index", index),
+            ("foreign key", foreign_key),
+        )
+        if present
+    ]
+    described = f"{' '.join(kinds) or 'constraint'} ({', '.join(columns)})"
+    if foreign_key:
+        described += f" -> {'.'.join(foreign_key)}"
+    if index and kind not in (None, "idx"):
+        described += f" using {kind}"
+    if any(order != "ASC" for order in orders):
+        described += f" ordered {' '.join(orders)}"
+    return described
 
 
 def _history_aliases(loader: MigrationLoader, labels: set[str]) -> tuple[str, ...]:

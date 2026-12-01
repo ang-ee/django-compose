@@ -461,8 +461,66 @@ All package migration comparisons use this state calculation.
 autodetector. Django owns `--check`, `--dry-run`, `--empty`, `--merge`, `--update`,
 serialization and file destinations. There is no custom multi-phase authoring or
 whole-command rollback journal; native command semantics apply. Authoring may
-read routed databases for the [drop guard](#drop-guard), but does not write migration
-recorder rows. Native `migrate` owns application and recording.
+read routed databases for the [drop guard](#drop-guard), and writes no migration
+recorder rows except for an adoption, below. Native `migrate` owns application and
+recording.
+
+`makemigrations --adopt` first adopts, then authors, without prompting, over
+`migrations.authoring_labels()`: the build record's history labels less history-only
+labels and labels whose `MIGRATION_MODULES` entry is `None`. A recorded row matches a
+label when it names one of its migration files or a migration a file's `replaces`
+lists. A label is adopted when its database records rows and none of them match:
+without files it gets an initial migration named `adopted`; with files, only when
+every operation in them is one of Django's plain schema operations (`CreateModel`,
+`DeleteModel`, `RenameModel`, `AlterModelTable`, `AlterModelTableComment`,
+`AlterUniqueTogether`, `AlterIndexTogether`, `AlterOrderWithRespectTo`,
+`AlterModelOptions`, `AlterModelManagers`, `AddField`, `RemoveField`, `AlterField`,
+`RenameField`, `AddIndex`, `RemoveIndex`, `RenameIndex`, `AddConstraint`,
+`RemoveConstraint`, `AlterConstraint`, by exact class). Any other operation, including
+`IntendedRemoveField`, `IntendedDeleteModel` and custom ones, is refused by name, as are
+rows no file holds beside rows that match, rows on a database the router sends none of
+the label's models, rows or candidates on more than one database, a database that
+cannot roll back DDL, and a schema-qualified `db_table`. A label without managed models
+has nothing to compare and keeps its rows.
+
+The adoption builds the state the label's migrations reach beside its real tables,
+with a deterministic reference name for each table, many-to-many table, `Meta.indexes`
+name and `Meta.constraints` name, inside a transaction that is always rolled back
+(SQLite disables foreign-key checks before it; PostgreSQL sets a ten-second
+`lock_timeout`), and reads both sides after the schema editor exits through the same
+introspection, pairing them through the model and mapping reference names back. On every
+backend it compares, per table: every `get_table_list` and `get_table_description`
+attribute but the name, plus the field family from `get_field_type` (an auto field's
+default and identity flag excepted, so a serial and an identity key are equal); the
+primary-key columns; each foreign key's target and database `on_delete`; and each explicit
+index and constraint name, which later migrations address by name. On PostgreSQL it also
+compares each column's `format_type(atttypid, atttypmod)`, so type modifiers such as
+`vector(3)` or `bit(4)` count, and each index's `pg_get_indexdef` without its own name
+and each constraint's `pg_get_constraintdef`: access method, opclasses, expressions,
+partial conditions, `INCLUDE`, `NULLS NOT DISTINCT`, check conditions, deferral and
+foreign-key actions. Other backends compare a multiset of name-free constraint and index
+shapes instead (columns, primary key, unique, foreign key, check, index, type, orders),
+which does not see conditions, expressions, opclasses, `include`, deferral or
+`nulls_distinct`; SQLite reports no decimal precision or scale and no comments either. No
+backend compares Python-only field and model facts, implicit index and constraint names,
+column order, rows, sequences, triggers, views or grants, and none reports a table the
+history does not create. A build error, such as a missing extension type or a lock that
+times out, refuses naming it. On a match the label's migrations are recorded as applied
+and its other rows removed, in one transaction with the file rollback history reset uses,
+which removes only the files that run wrote; on a difference the refusal lists each one
+and nothing is written or recorded. With no candidate it writes nothing. Aliases that
+name one database, as `provision.database_identity` tells (PostgreSQL's database name and
+cluster system identifier, SQLite's resolved file, otherwise host, port and name), count
+as one database: its rows are read once and it is locked and adopted once. A run holds
+the advisory lock `provision` takes, once on each distinct PostgreSQL database, and
+refuses at once while another run or a provision holds it; on SQLite a file another run
+wrote first, or a database another run holds locked, is a refusal to run again. Lost files of a label that another label's files still depend on,
+and an initial migration that needs another label's unwritten change, are refused naming
+the remedy, including the case of an app that extends the adopted label's models.
+`--dry-run` reports what it would adopt and leaves those labels' initial migrations out of
+its authoring report, and `--check` exits 1 when an adoption is pending. `--wait-db
+SECONDS` waits for every configured database first.
+[Proposal 0006](proposals/0006-adopt-history.md) records these decisions.
 
 `migrations.check_native_history(apps, *, labels)` compares native graph state
 with effective composed state without database access. `migrations.history_labels()`

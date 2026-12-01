@@ -11,6 +11,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any, cast
 
 from django.apps import apps
@@ -179,9 +180,33 @@ class ProvisionContext:
         )
 
 
+def database_identity(connection: BaseDatabaseWrapper) -> tuple[Any, ...]:
+    """The database ``connection`` reaches, so that aliases naming one database count once.
+
+    PostgreSQL answers with the database's name and its cluster's system identifier, SQLite
+    with its resolved file, and another backend with its settings' host, port and name; an
+    in-memory SQLite database is its alias's own.
+    """
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT current_database(), system_identifier FROM pg_control_system()")
+            return ("postgresql", *cursor.fetchone())
+    settings = connection.settings_dict
+    name = str(settings["NAME"])
+    if connection.vendor == "sqlite":
+        if name == ":memory:" or name.startswith("file:"):
+            return ("sqlite", connection.alias, name)
+        return ("sqlite", str(Path(name).resolve()))
+    return (connection.vendor, settings.get("HOST"), settings.get("PORT"), name)
+
+
 @contextmanager
-def advisory_lock(connection: BaseDatabaseWrapper) -> Iterator[None]:
-    """Hold a dedicated unpooled physical PostgreSQL session across all steps."""
+def advisory_lock(connection: BaseDatabaseWrapper, *, wait: bool = True) -> Iterator[None]:
+    """Hold a dedicated unpooled physical PostgreSQL session across all steps.
+
+    Provision and history adoption share the lock. Without ``wait`` a lock another session holds
+    refuses at once rather than queueing behind it.
+    """
     if connection.vendor != "postgresql":
         yield
         return
@@ -192,7 +217,15 @@ def advisory_lock(connection: BaseDatabaseWrapper) -> Iterator[None]:
     try:
         physical.autocommit = True
         with physical.cursor() as cursor:
-            cursor.execute("SELECT pg_advisory_lock(%s)", (PROVISION_LOCK,))
+            if wait:
+                cursor.execute("SELECT pg_advisory_lock(%s)", (PROVISION_LOCK,))
+            else:
+                cursor.execute("SELECT pg_try_advisory_lock(%s)", (PROVISION_LOCK,))
+                if not cursor.fetchone()[0]:
+                    raise CommandError(
+                        f"database {connection.alias!r} is busy: provision or makemigrations --adopt "
+                        "is running on it; run again once it has finished"
+                    )
             locked = True
         yield
     finally:
@@ -205,7 +238,10 @@ def advisory_lock(connection: BaseDatabaseWrapper) -> Iterator[None]:
 
 
 def wait_for_database(command: BaseCommand, seconds: int, *, using: str = "default") -> None:
-    """Retry native connection establishment, retaining the final diagnostic."""
+    """Retry native connection establishment, retaining the final diagnostic.
+
+    Shared by the commands that wait, so its messages name the database, not a command.
+    """
     connection = connections[using]
     last_error: OperationalError | None = None
     for attempt in range(1, max(seconds, 1) + 1):
@@ -218,11 +254,9 @@ def wait_for_database(command: BaseCommand, seconds: int, *, using: str = "defau
             connection.close()
             return
         if attempt < seconds:
-            command.stdout.write(f"provision: waiting for database ({attempt}/{seconds})...")
+            command.stdout.write(f"waiting for database {using!r} ({attempt}/{seconds})...")
             time.sleep(1)
-    raise CommandError(
-        f"provision: database {using!r} did not accept connections within {seconds}s: {last_error}"
-    )
+    raise CommandError(f"database {using!r} did not accept connections within {seconds}s: {last_error}")
 
 
 def require_provisioned(using: str = "default", timeout: float = 0) -> None:
