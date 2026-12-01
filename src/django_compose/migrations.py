@@ -26,7 +26,7 @@ from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.utils import names_digest, split_identifier
 from django.db.migrations import Migration
 from django.db.migrations.autodetector import MigrationAutodetector
-from django.db.migrations.exceptions import InconsistentMigrationHistory
+from django.db.migrations.exceptions import InconsistentMigrationHistory, NodeNotFoundError
 from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.graph import MigrationGraph
 from django.db.migrations.loader import MigrationLoader
@@ -1848,7 +1848,7 @@ def reset_migration_history(
         )
         return [migration for migrations in changes.values() for migration in migrations]
 
-    _record_history(connection, directories, initials, replacing=replaced)
+    _record_history(connection, directories, initials, replacing=replaced, exact=True)
     count = MigrationRecorder(connection).migration_qs.filter(app__in=labels).count()
     return labels, len(replaced), count
 
@@ -1859,18 +1859,23 @@ def _record_history(
     author: Callable[[], Iterable[Migration]],
     *,
     replacing: Iterable[Path] = (),
+    exact: bool = False,
 ) -> list[tuple[str, str]]:
     """Replace the history of ``directories``' labels and record it as applied, all or nothing.
 
-    Remove the ``replacing`` files, write the migrations ``author`` then returns, record exactly
-    the labels' migration nodes as applied on ``connection`` and remove the labels' other rows
-    there, in one transaction that ends with Django's consistency check. On any failure every
-    written file is removed and every replaced one restored with its bytes and permissions.
-    Return the removed rows, sorted.
+    Remove the ``replacing`` files, write the migrations ``author`` then returns, each only where
+    no file of its name exists, record exactly the labels' migration nodes as applied on
+    ``connection`` and remove the labels' other rows there, in one transaction that ends with
+    Django's consistency check. On any failure every replaced file is restored with its bytes
+    and permissions, and the files this call wrote are removed. With ``exact``, as for history
+    reset, every other file that appeared in the packages meanwhile is removed too, restoring
+    them exactly; without it a file another process wrote there is never removed. Return the
+    removed rows, sorted.
     """
     labels = set(directories)
     baseline = {path for directory in directories.values() for path in directory.glob("*.py")}
     original = {path: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) for path in replacing}
+    written: list[Path] = []
     try:
         for path in original:
             path.unlink()
@@ -1879,9 +1884,11 @@ def _record_history(
             writer = MigrationWriter(migration, include_header=False)
             path = Path(writer.path)
             # As native makemigrations does, a package it writes into is a package.
-            if not (path.parent / "__init__.py").exists():
-                atomic_write(path.parent / "__init__.py", b"", exclusive=True)
-            atomic_write(path, writer.as_string().encode(), exclusive=True)
+            for target, content in ((path.parent / "__init__.py", b""), (path, writer.as_string().encode())):
+                if target.name == "__init__.py" and target.exists():
+                    continue
+                atomic_write(target, content, exclusive=True)
+                written.append(target)
         _forget_history(labels)
         fresh = MigrationExecutor(connection).loader
         nodes = {key for key in fresh.graph.nodes if key[0] in labels}
@@ -1895,10 +1902,15 @@ def _record_history(
                 recorder.record_unapplied(label, name)
             fresh.check_consistent_history(connection)
     except BaseException:
-        for directory in directories.values():
-            for path in directory.glob("*.py"):
-                if path not in baseline:
-                    path.unlink()
+        if exact:
+            written.extend(
+                path
+                for directory in directories.values()
+                for path in directory.glob("*.py")
+                if path not in baseline
+            )
+        for path in reversed(written):
+            path.unlink(missing_ok=True)
         for path, (content, mode) in original.items():
             atomic_write(path, content, mode=mode)
         _forget_history(labels)
@@ -2019,7 +2031,15 @@ def _adoption_candidates(loader: MigrationLoader, labels: Sequence[str]) -> list
     return candidates
 
 
-def _adopt_history(labels: Iterable[str], *, dry_run: bool = False) -> list[str]:
+class _Adoption(NamedTuple):
+    """What an adoption did, or would do under ``dry_run``: a report line per adopted label,
+    and the labels whose initial migration it writes."""
+
+    lines: tuple[str, ...]
+    initial: frozenset[str]
+
+
+def _adopt_history(labels: Iterable[str], *, dry_run: bool = False) -> _Adoption:
     """Adopt each authoring label whose database records history none of its files hold.
 
     A label without files gets its initial migration, named ``adopted`` and written as native
@@ -2028,14 +2048,21 @@ def _adopt_history(labels: Iterable[str], *, dry_run: bool = False) -> list[str]
     reference names, inside a transaction that is always rolled back, and both sides are read
     through the backend's introspection. On a match the label's migrations are recorded as
     applied and its other rows removed, in one transaction with file rollback; on a difference
-    nothing is written or recorded, and the refusal lists every difference. Return a line per
-    adopted label, or no lines where there is nothing to adopt.
+    nothing is written or recorded, and the refusal lists every difference.
     """
     selected = sorted(set(labels) & set(authoring_labels()))
-    loader = MigrationLoader(None, ignore_no_migrations=True)
+    try:
+        loader = MigrationLoader(None, ignore_no_migrations=True)
+    except NodeNotFoundError as error:
+        missing, dependent = error.node[0], getattr(error.origin, "app_label", error.origin)
+        raise CommandError(
+            f"{_ADOPT}: {error}. The migration files of {missing} are gone while {dependent} still "
+            f"depends on them: restore the files of {missing}, or remove those of {dependent} too so "
+            f"that both are adopted. {_NOTHING}"
+        ) from error
     candidates = _adoption_candidates(loader, selected)
     if not candidates:
-        return []
+        return _Adoption((), frozenset())
     if len(aliases := sorted({candidate.alias for candidate in candidates})) > 1:
         raise CommandError(
             f"{_ADOPT}: databases {', '.join(map(repr, aliases))} each need adopting; "
@@ -2050,27 +2077,24 @@ def _adopt_history(labels: Iterable[str], *, dry_run: bool = False) -> list[str]
     if connection.in_atomic_block:
         raise CommandError(f"{_ADOPT}: requires an independent autocommit connection. {_NOTHING}")
     adopted = {candidate.label for candidate in candidates}
-    new = {candidate.label for candidate in candidates if not candidate.files}
+    new = frozenset(candidate.label for candidate in candidates if not candidate.files)
     before, after = effective_states(loader, global_apps)
     initials: list[Migration] = []
     if new:
         # The autodetector consumes the indexes and constraints of the state it is given.
         detector = MigrationAutodetector(
-            before.clone(), after.clone(), MigrationQuestioner(specified_apps=new)
+            before.clone(), after.clone(), MigrationQuestioner(specified_apps=set(new))
         )
         changes = detector.changes(
             graph=loader.graph,
-            trim_to_apps=new,
-            convert_apps=new,
+            trim_to_apps=set(new),
+            convert_apps=set(new),
             # Not 0001_initial: an old row of that name would read as this migration applied,
             # and an adoption interrupted after writing it could not be told apart and resumed.
             migration_name="adopted",
         )
         if needed := sorted(set(changes) - new):
-            raise CommandError(
-                f"{_ADOPT}: the initial migrations of {', '.join(sorted(new))} also need unwritten "
-                f"changes to {', '.join(needed)}; write and apply those first. {_NOTHING}"
-            )
+            raise CommandError(_needed(new, needed))
         initials = [migration for label in sorted(changes) for migration in changes[label]]
     # The state the adopted labels' migrations reach: the new initials reach the composed models.
     models = {key: model.clone() for key, model in before.models.items() if key[0] not in new}
@@ -2097,13 +2121,52 @@ def _adopt_history(labels: Iterable[str], *, dry_run: bool = False) -> list[str]
             removed = _record_history(connection, directories, lambda: initials)
         except InconsistentMigrationHistory as error:
             raise CommandError(f"{_ADOPT}: {error} {_NOTHING}") from error
+        except FileExistsError as error:
+            raise CommandError(
+                f"{_ADOPT}: {error.filename} was written by another run first; run again. {_NOTHING}"
+            ) from error
     verb = "would adopt" if dry_run else "adopted"
-    return [
-        f"{verb} {candidate.label} on database {connection.alias!r}: "
-        f"{', '.join(recorded[candidate.label])} recorded as applied; rows removed: "
-        + (", ".join(name for label, name in removed if label == candidate.label) or "none")
-        for candidate in candidates
-    ]
+    return _Adoption(
+        tuple(
+            f"{verb} {candidate.label} on database {connection.alias!r}: "
+            f"{', '.join(recorded[candidate.label])} recorded as applied; rows removed: "
+            + (", ".join(name for label, name in removed if label == candidate.label) or "none")
+            for candidate in candidates
+        ),
+        new,
+    )
+
+
+def _needed(new: frozenset[str], needed: Sequence[str]) -> str:
+    """The refusal for initial migrations of ``new`` labels that need ``needed`` labels' changes.
+
+    An app that extends a model of a new label puts its fields there, which the database lacks
+    until that app's own migration exists; only taking it out lets the label be adopted first.
+    """
+    labels = {config.name: config.label for config in global_apps.get_app_configs()}
+    extending = sorted(
+        {
+            labels[app]
+            for label in new
+            for model in global_apps.get_app_config(label).get_models()
+            for _, app in vars(model).get("compose_contributed_field_origins", ())
+            if labels.get(app) in needed
+        }
+    )
+    others = [label for label in needed if label not in extending]
+    reasons = []
+    if extending:
+        reasons.append(
+            f"{', '.join(extending)} extends models of {', '.join(sorted(new))}, whose database has no "
+            f"storage for what it adds yet: take {', '.join(extending)} out of the composition, run "
+            "again so that they are adopted, then add it back"
+        )
+    if others:
+        reasons.append(
+            f"the initial migrations of {', '.join(sorted(new))} also need unwritten changes to "
+            f"{', '.join(others)}: write and apply those first"
+        )
+    return f"{_ADOPT}: {'; '.join(reasons)}. {_NOTHING}"
 
 
 def _reference_name(name: str, limit: int | None) -> str:
@@ -2130,6 +2193,10 @@ class _Table(NamedTuple):
     relations: dict[str, tuple[Any, ...]]
     shapes: Counter[tuple[Any, ...]]
     names: frozenset[str]
+    # PostgreSQL only: each column's type with its modifiers, and each index and constraint
+    # definition without its own name.
+    types: dict[str, str]
+    definitions: Counter[str]
 
 
 def _differences(connection: BaseDatabaseWrapper, state: ProjectState, labels: set[str]) -> list[str]:
@@ -2215,13 +2282,14 @@ def _compare(
 ) -> list[str]:
     introspection = connection.introspection
     tables = {info.name: info for info in introspection.get_table_list(cursor)}
+    rename = _renaming(cursor, back) if connection.vendor == "postgresql" else None
     lines = []
     for table, twin_table in pairs:
         if table not in tables:
             lines.append(f"{table}: missing")
             continue
-        actual = _table(connection, cursor, tables[table], back)
-        expected = _table(connection, cursor, tables[twin_table], back)
+        actual = _table(connection, cursor, tables[table], back, rename)
+        expected = _table(connection, cursor, tables[twin_table], back, rename)
         lines.extend(
             f"{table}: {fact} {actual.info.get(fact)!r}, expected {expected.info.get(fact)!r}"
             for fact in sorted(actual.info.keys() | expected.info.keys())
@@ -2237,6 +2305,8 @@ def _compare(
                 for fact in sorted(have.keys() | want.keys())
                 if have.get(fact) != want.get(fact)
             )
+            if (have_type := actual.types.get(column)) != (want_type := expected.types.get(column)):
+                lines.append(f"{table}.{column}: type {have_type}, expected {want_type}")
         if actual.primary_key != expected.primary_key:
             lines.append(
                 f"{table}: primary key ({', '.join(actual.primary_key)}), "
@@ -2249,10 +2319,17 @@ def _compare(
                     f"{table}.{column}: foreign key {_relation(have_relation)}, "
                     f"expected {_relation(want_relation)}"
                 )
-        for shape, count in sorted((expected.shapes - actual.shapes).items(), key=repr):
-            lines.extend(f"{table}: {_shape(shape)} missing" for _ in range(count))
-        for shape, count in sorted((actual.shapes - expected.shapes).items(), key=repr):
-            lines.extend(f"{table}: {_shape(shape)} unexpected" for _ in range(count))
+        if rename is not None:
+            # PostgreSQL's own definitions: conditions, expressions, opclasses, include, deferral.
+            for definition, count in sorted((expected.definitions - actual.definitions).items()):
+                lines.extend(f"{table}: {definition} missing" for _ in range(count))
+            for definition, count in sorted((actual.definitions - expected.definitions).items()):
+                lines.extend(f"{table}: {definition} unexpected" for _ in range(count))
+        else:
+            for shape, count in sorted((expected.shapes - actual.shapes).items(), key=repr):
+                lines.extend(f"{table}: {_shape(shape)} missing" for _ in range(count))
+            for shape, count in sorted((actual.shapes - expected.shapes).items(), key=repr):
+                lines.extend(f"{table}: {_shape(shape)} unexpected" for _ in range(count))
         lines.extend(
             f"{table}: index or constraint {name!r} missing"
             for name in explicit.get(table, ())
@@ -2261,7 +2338,59 @@ def _compare(
     return sorted(lines)
 
 
-def _table(connection: BaseDatabaseWrapper, cursor: Any, info: Any, back: Mapping[str, str]) -> _Table:
+def _renaming(cursor: Any, back: Mapping[str, str]) -> Callable[[str], str]:
+    """Rewrite PostgreSQL's rendering of each reference table name to its real table's.
+
+    Both names are rendered as PostgreSQL renders identifiers, and a reference name is only
+    replaced where it stands as a whole identifier.
+    """
+    twins = sorted(back, key=len, reverse=True)
+    cursor.execute(
+        "SELECT quote_ident(name) FROM unnest(%s::text[]) WITH ORDINALITY AS t(name, n) ORDER BY n",
+        [[*twins, *(back[twin] for twin in twins)]],
+    )
+    quoted = [row[0] for row in cursor.fetchall()]
+    names = dict(zip(quoted[: len(twins)], quoted[len(twins) :], strict=True))
+    if not names:
+        return lambda definition: definition
+    pattern = re.compile(r'(?<![\w$"])(' + "|".join(map(re.escape, names)) + r')(?![\w$"])')
+    return lambda definition: pattern.sub(lambda match: names[match[1]], definition)
+
+
+def _definitions(
+    cursor: Any, table: str, rename: Callable[[str], str]
+) -> tuple[dict[str, str], Counter[str]]:
+    """PostgreSQL's type of each column of ``table``, with its modifiers, and the definition of
+    each index and constraint on it, without the object's own name."""
+    cursor.execute(
+        "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute "
+        "WHERE attrelid = %s::regclass AND attnum > 0 AND NOT attisdropped",
+        [table],
+    )
+    types = dict(cursor.fetchall())
+    definitions: Counter[str] = Counter()
+    cursor.execute(
+        "SELECT quote_ident(c.relname), pg_get_indexdef(i.indexrelid) FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = %s::regclass",
+        [table],
+    )
+    for own, definition in cursor.fetchall():
+        definitions[rename(definition.replace(f" INDEX {own} ON ", " INDEX ON ", 1))] += 1
+    cursor.execute(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = %s::regclass", [table]
+    )
+    for (definition,) in cursor.fetchall():
+        definitions["constraint " + rename(definition)] += 1
+    return types, definitions
+
+
+def _table(
+    connection: BaseDatabaseWrapper,
+    cursor: Any,
+    info: Any,
+    back: Mapping[str, str],
+    rename: Callable[[str], str] | None = None,
+) -> _Table:
     introspection = connection.introspection
     name = info.name
     columns = {}
@@ -2302,6 +2431,9 @@ def _table(connection: BaseDatabaseWrapper, cursor: Any, info: Any, back: Mappin
         ] += 1
     table_info = info._asdict()
     del table_info["name"]
+    types, definitions = (
+        _definitions(cursor, connection.ops.quote_name(name), rename) if rename else ({}, Counter())
+    )
     return _Table(
         table_info,
         columns,
@@ -2309,6 +2441,8 @@ def _table(connection: BaseDatabaseWrapper, cursor: Any, info: Any, back: Mappin
         relations,
         shapes,
         frozenset(constraints),
+        types,
+        definitions,
     )
 
 

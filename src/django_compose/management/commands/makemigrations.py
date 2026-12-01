@@ -1,6 +1,7 @@
 """Author native migrations under the shared drop guard, optionally adopting a database first."""
 
 import sys
+from contextlib import ExitStack
 from typing import Any
 
 from django.core.management.base import CommandError, CommandParser
@@ -9,7 +10,7 @@ from django.db import connections
 
 from django_compose.management import require_serving_mode
 from django_compose.migrations import DropGuardAutodetector, _adopt_history, authoring_labels
-from django_compose.provision import wait_for_database
+from django_compose.provision import advisory_lock, wait_for_database
 
 
 class Command(NativeCommand):
@@ -40,14 +41,26 @@ class Command(NativeCommand):
         if options.get("wait_db") is not None:
             for alias in sorted(connections):
                 wait_for_database(self, options["wait_db"], using=alias)
-        if options.get("adopt"):
-            if combined := [flag for flag in ("empty", "merge", "update") if options.get(flag)]:
-                raise CommandError(f"--adopt cannot be combined with --{', --'.join(combined)}")
-            options["interactive"] = False
-            app_labels = app_labels or authoring_labels()
-            adopted = _adopt_history(app_labels, dry_run=options["dry_run"] or options["check_changes"])
-            for line in adopted:
+        if not options.get("adopt"):
+            return super().handle(*app_labels, **options)
+        if combined := [flag for flag in ("empty", "merge", "update") if options.get(flag)]:
+            raise CommandError(f"--adopt cannot be combined with --{', --'.join(combined)}")
+        options["interactive"] = False
+        labels = app_labels or authoring_labels()
+        rehearsal = options["dry_run"] or options["check_changes"]
+        with ExitStack() as locks:
+            # One adopting and authoring run per database at a time, and none beside provision.
+            for alias in sorted(connections):
+                locks.enter_context(advisory_lock(connections[alias], wait=False))
+            adoption = _adopt_history(labels, dry_run=rehearsal)
+            for line in adoption.lines:
                 self.stdout.write(line)
-            if adopted and options["check_changes"]:
+            if adoption.lines and options["check_changes"]:
                 sys.exit(1)
-        return super().handle(*app_labels, **options)
+            if rehearsal:
+                # A rehearsal writes no initial for an adopted label, so native authoring would
+                # report the initial migration that adoption writes under its own name.
+                labels = tuple(label for label in labels if label not in adoption.initial)
+                if not labels:
+                    return None
+            return super().handle(*labels, **options)

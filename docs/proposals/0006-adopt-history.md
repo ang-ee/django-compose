@@ -53,12 +53,28 @@ states the contract; this record keeps the choices behind it.
   is not routed to, rows on two databases, or candidates on two databases are refused,
   since one recorder transaction cannot span them.
 
-## Not compared
+## Compared, and not
 
-Python-only field and model facts, check and partial conditions, expression terms,
-`include`, `opclasses`, `deferrable`, `nulls_distinct`, implicit constraint and index
-names, rows, sequences, triggers, views, grants and tables the history does not
-create. A label with no models has nothing to compare and is left as it is.
+Both sides go through the same backend introspection. Every backend compares tables,
+columns, field families, nullability, collations, database defaults, primary keys,
+foreign-key targets with their database `on_delete`, and explicit index and constraint
+names. PostgreSQL adds each column's `format_type` (type modifiers such as `vector(3)`)
+and each index's and constraint's own definition (`pg_get_indexdef`,
+`pg_get_constraintdef`, own names left out, reference names mapped back), so access
+methods, opclasses, expressions, partial and check conditions, `include`,
+`nulls_distinct` and deferral count; a review showed that without them an `hnsw`
+opclass, a check condition and a partial condition each adopted a mismatch. Other
+backends compare name-free shapes (columns, uniqueness, kind, order) and do not see
+those; SQLite reports no decimal precision or scale and has no comments. No backend
+compares Python-only field and model facts, implicit names, column order, rows,
+sequences, triggers, views or grants, or reports tables the history does not create. A
+label without managed models has nothing to compare and is left as it is.
+
+## Concurrency
+
+A run holds the advisory lock `provision` takes on each PostgreSQL database, without
+waiting: a concurrent run or provision refuses at once. On other backends a file another
+run wrote first refuses the later run, and a failed run removes only the files it wrote.
 
 ## Compatibility
 

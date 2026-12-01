@@ -10,15 +10,22 @@
   rolls back, and compares the two through Django's introspection. On a match it
   records the label's migrations as applied and removes its other rows, naming them. On
   a difference it writes and records nothing and lists each difference by table and
-  column. It then authors every pending migration of the history labels without
-  prompting. See [adopt](docs/migrations.md#adopt-a-database-whose-history-has-no-files)
-  and [proposal 0006](docs/proposals/0006-adopt-history.md).
+  column. On PostgreSQL the comparison includes each column's type modifiers and each
+  index's and constraint's own definition (opclasses, expressions, partial and check
+  conditions, `include`, deferral); other backends compare name-free shapes. A run holds
+  `provision`'s advisory lock on PostgreSQL and refuses while another run holds it. It
+  then authors every pending migration of the history labels without prompting. See
+  [adopt](docs/migrations.md#adopt-a-database-whose-history-has-no-files) and
+  [proposal 0006](docs/proposals/0006-adopt-history.md).
 - Add `makemigrations --wait-db SECONDS`, which waits for every configured database
   to accept connections first.
 - Add `migrations.authoring_labels()`: the history labels a host authors and adopts,
   less history-only labels and labels whose migrations `MIGRATION_MODULES` switches off.
 - `reset_migration_history` writes and records through the same helper as an
-  adoption; its behaviour is unchanged.
+  adoption; its behaviour is unchanged. An adoption that fails removes only the files
+  it wrote, never a file a concurrent run wrote.
+- `provision.advisory_lock(connection, *, wait=True)`: with `wait=False` a lock another
+  session holds refuses at once.
 - `provision.wait_for_database` names the database it waits for and no longer prefixes
   its messages with `provision:`, since `makemigrations --wait-db` shares it.
 - **Upgrade impact:** none for existing commands. `makemigrations` without `--adopt`

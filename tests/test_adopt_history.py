@@ -219,6 +219,7 @@ class Host:
             text=True,
             timeout=120,
             check=False,
+            stdin=subprocess.DEVNULL,
         )
 
     def ok(self, script: str) -> str:
@@ -250,12 +251,12 @@ def host(tmp_path: Path) -> Iterator[Host]:
     created.close()
 
 
-def _migrated(host: Host) -> None:
+def _migrated(host: Host, source: str = CATALOG) -> None:
     """A catalog with two applied migrations and a row of data."""
-    host.app("catalog", CATALOG)
+    host.app("catalog", source)
     host.compose("catalog")
     host.ok("make('catalog', interactive=False, verbosity=0)\n")
-    host.app("catalog", CATALOG.replace("    # extra", NOTE))
+    host.app("catalog", source.replace("    # extra", NOTE))
     host.compose()
     host.ok(
         "make('catalog', interactive=False, verbosity=0)\n"
@@ -535,6 +536,7 @@ def test_dry_run_and_check_report_and_change_nothing(host: Host) -> None:
     host.forget_files()
     output = host.ok("adopt(dry_run=True, verbosity=1)\nprint('ROWS', rows())\n")
     assert "would adopt catalog on database 'default': 0001_adopted recorded as applied" in output
+    assert "0001_initial.py" not in output and "Migrations for" not in output, output
     assert "ROWS ['0001_initial', '0002_item_note']" in output
     assert host.history() == {}
     result = host.run("adopt(check_changes=True, verbosity=1)\n")
@@ -700,3 +702,354 @@ def test_a_table_the_database_cannot_create_is_a_refusal_naming_the_error(host: 
     ) in output, output
     assert "ROWS ['0001_initial', '0002_item_note']" in output
     assert host.history() == {}
+
+
+def _shelved(host: Host) -> None:
+    """The migrated catalog, and a shelf app whose history depends on it."""
+    _migrated(host)
+    host.app("shelf", SHELF)
+    host.compose("catalog", "shelf")
+    host.ok(
+        "make('shelf', interactive=False, verbosity=0)\n"
+        "call_command('migrate', interactive=False, verbosity=0)\n"
+    )
+
+
+BITS = """
+
+class Bits(models.Field):
+    def __init__(self, *args, length=3, **kwargs):
+        self.length = length
+        super().__init__(*args, **kwargs)
+
+    def deconstruct(self):
+        name, path, args, kwargs = super().deconstruct()
+        return name, path, args, {**kwargs, "length": self.length}
+
+    def db_type(self, connection):
+        return f"bit({self.length})"
+
+
+class Tag("""
+POSTGRESQL_CATALOG = (
+    CATALOG.replace("\n\nclass Tag(", BITS, 1)
+    .replace(
+        "from django.db import models\n",
+        "from django.db import models\nfrom django.db.models.functions import Lower\n",
+    )
+    .replace("    # extra", "    flags = Bits(length=3, null=True)\n    # extra")
+    .replace(
+        '        indexes = [models.Index(fields=["rank"], name="catalog_item_rank_ix")]',
+        "        indexes = [\n"
+        '            models.Index(fields=["rank"], name="catalog_item_rank_ix"),\n'
+        "            models.Index(\n"
+        '                fields=["code"], name="catalog_item_code_ops", opclasses=["varchar_pattern_ops"]\n'
+        "            ),\n"
+        '            models.Index(Lower("title"), name="catalog_item_title_lower"),\n'
+        "        ]",
+    )
+)
+DEFINITIONS = [
+    (
+        "a type modifier",
+        ("Bits(length=3", "Bits(length=4"),
+        "catalog_item.flags: type bit(3), expected bit(4)",
+    ),
+    ("an opclass", (', opclasses=["varchar_pattern_ops"]', ""), "(code varchar_pattern_ops) unexpected"),
+    ("an expression", ('Lower("title")', 'Lower("code")'), "(lower((code)::text)) missing"),
+    (
+        "an include",
+        ('name="catalog_item_rank_ix")', 'name="catalog_item_rank_ix", include=["title"])'),
+        "(rank) INCLUDE (title) missing",
+    ),
+    ("a check condition", ("rank__lt=1000", "rank__lt=2000"), "CHECK ((rank < 2000)) missing"),
+    (
+        "a partial condition",
+        ("condition=models.Q(rank__gt=0)", "condition=models.Q(rank__gt=1)"),
+        "WHERE (rank > 1) missing",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "edit, line", [pytest.param(edit, line, id=name) for name, edit, line in DEFINITIONS]
+)
+def test_postgresql_compares_types_and_definitions_introspection_lacks(
+    tmp_path: Path, edit: tuple[str, str], line: str
+) -> None:
+    if _postgres() is None:
+        pytest.skip("set DJANGO_COMPOSE_PROVISION_POSTGRES_ENV")
+    host = Host(tmp_path, "postgresql")
+    try:
+        _migrated(host, POSTGRESQL_CATALOG)
+        host.forget_files()
+        source = POSTGRESQL_CATALOG.replace("    # extra", NOTE)
+        assert edit[0] in source
+        host.app("catalog", source.replace(*edit))
+        host.compose()
+        output = host.ok("adopt(verbosity=1)\nprint('ROWS', rows())\nprint('TABLES', tables())\n")
+        assert "differs from the migrations of catalog" in output, output
+        assert line in output, output
+        assert "ROWS ['0001_initial', '0002_item_note']" in output
+        tables = re.search(r"TABLES (\[.*\])", output)
+        assert tables is not None and not [t for t in eval(tables[1]) if REFERENCE.match(t)]
+    finally:
+        host.close()
+
+
+NOTES = """\
+from django.db import models
+from django_compose.models import Composable
+
+
+class Memo(Composable, concrete=True):
+    text = models.CharField(max_length=10)
+
+    class Meta:
+        abstract = True
+"""
+
+
+def test_candidates_on_two_databases_are_refused(host: Host) -> None:
+    other = {"ENGINE": "django.db.backends.sqlite3", "NAME": str(host.root / "other")}
+    host.extra_settings = f"DATABASES['other'] = {other!r}\n"
+    host.app("catalog", CATALOG)
+    host.app("notes", NOTES)
+    host.compose("catalog", "notes")
+    host.ok(
+        "make(interactive=False, verbosity=0)\n"
+        "for alias in ('default', 'other'):\n"
+        "    call_command('migrate', database=alias, interactive=False, verbosity=0)\n"
+        "for alias, label in (('default', 'notes'), ('other', 'catalog')):\n"
+        "    recorder = MigrationRecorder(connections[alias])\n"
+        "    for name in rows(label, alias):\n"
+        "        recorder.record_unapplied(label, name)\n"
+    )
+    host.forget_files("catalog")
+    host.forget_files("notes")
+    output = host.ok("adopt(verbosity=1)\n")
+    assert "databases 'default', 'other' each need adopting; adopt one database at a time" in output, output
+    assert host.history() == {}
+
+
+def test_an_open_transaction_is_refused(host: Host) -> None:
+    _migrated(host)
+    host.forget_files()
+    output = host.ok(
+        "from django.db import transaction\nwith transaction.atomic():\n    adopt(verbosity=1)\n"
+    )
+    assert "REFUSED makemigrations --adopt: requires an independent autocommit connection" in output, output
+    assert host.history() == {}
+
+
+PINS = """\
+from django.db import models
+from django_compose.models import Composable
+
+
+class Pin(Composable, concrete=True):
+    text = models.CharField(max_length=10)
+
+    class Meta:
+        abstract = True
+
+
+class ItemPin(Composable, extends="catalog.Item"):
+    pin = models.ForeignKey("pins.Pin", null=True, on_delete=models.SET_NULL, related_name="+")
+
+    class Meta:
+        abstract = True
+"""
+
+
+def test_an_initial_needing_an_extending_apps_migration_names_that_app(host: Host) -> None:
+    _migrated(host)
+    host.forget_files()
+    host.app("pins", PINS)
+    host.compose("catalog", "pins")
+    output = host.ok("adopt(verbosity=1)\nprint('ROWS', rows())\n")
+    assert (
+        "pins extends models of catalog, whose database has no storage for what it adds yet: "
+        "take pins out of the composition, run again so that they are adopted, then add it back"
+    ) in output, output
+    assert "ROWS ['0001_initial', '0002_item_note']" in output
+    assert host.history() == {}
+
+
+def test_an_initial_needing_another_labels_unwritten_change_names_it(host: Host) -> None:
+    _shelved(host)
+    host.forget_files("shelf")
+    box = "class Box(Composable, concrete=True):\n    class Meta:\n        abstract = True\n\n\nclass Item("
+    host.app("catalog", CATALOG.replace("    # extra", NOTE).replace("class Item(", box))
+    host.app("shelf", SHELF.replace('"catalog.Item"', '"catalog.Box"'))
+    host.compose()
+    output = host.ok("adopt(verbosity=1)\n")
+    assert (
+        "the initial migrations of shelf also need unwritten changes to catalog: write and apply those first"
+    ) in output, output
+
+
+def test_a_held_table_lock_times_out_and_leaves_no_reference(tmp_path: Path) -> None:
+    if _postgres() is None:
+        pytest.skip("set DJANGO_COMPOSE_PROVISION_POSTGRES_ENV")
+    import psycopg
+
+    host = Host(tmp_path, "postgresql")
+    try:
+        _shelved(host)
+        host.forget_files("shelf")
+        with psycopg.connect(host.url, options=f"-c search_path={host.schema}") as holder:
+            holder.execute("LOCK TABLE catalog_item IN ACCESS EXCLUSIVE MODE")
+            run = subprocess.Popen(
+                [sys.executable, "-c", PRELUDE + "adopt('shelf', verbosity=1)\n"],
+                cwd=host.root,
+                env=host.environment,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            try:
+                output, _ = run.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                holder.rollback()
+                output, _ = run.communicate(timeout=60)
+                raise AssertionError("adoption waited for the lock: " + output) from None
+        assert "cannot create the tables of shelf to compare them" in output, output
+        assert "lock timeout" in output
+        output = host.ok("print('ROWS', rows('shelf'))\nprint('TABLES', tables())\n")
+        assert "ROWS ['0001_initial']" in output
+        tables = re.search(r"TABLES (\[.*\])", output)
+        assert tables is not None and not [t for t in eval(tables[1]) if REFERENCE.match(t)]
+    finally:
+        host.close()
+
+
+def test_explicit_labels_outside_the_history_are_not_adopted(host: Host) -> None:
+    # A native app keeps its history in its own package, outside the project's history labels.
+    host.app(
+        "legacy",
+        "from django.db import models\n\n\nclass Old(models.Model):\n    name = models.TextField()\n",
+    )
+    (host.root / "legacy" / "migrations").mkdir()
+    (host.root / "legacy" / "migrations" / "__init__.py").write_text("")
+    host.app("catalog", CATALOG)
+    host.compose("catalog", "legacy")
+    host.ok("make(interactive=False, verbosity=0)\ncall_command('migrate', interactive=False, verbosity=0)\n")
+    (host.root / "legacy" / "migrations" / "0001_initial.py").unlink()
+    output = host.ok("adopt('catalog', 'legacy', verbosity=1)\n")
+    assert "adopted" not in output and "REFUSED" not in output, output
+    assert not (host.root / "legacy" / "migrations" / "0001_adopted.py").exists()
+    assert (host.root / "legacy" / "migrations" / "0001_initial.py").exists()
+
+
+def test_a_schema_qualified_table_is_refused(host: Host) -> None:
+    host.app(
+        "boxes",
+        "from django.db import models\nfrom django_compose.models import Composable\n\n\n"
+        "class Box(Composable, concrete=True):\n"
+        '    class Meta:\n        abstract = True\n        db_table = \'"main"."boxes_box"\'\n',
+    )
+    host.compose("boxes")
+    host.ok(
+        "recorder = MigrationRecorder(connection)\nrecorder.ensure_schema()\n"
+        "recorder.record_applied('boxes', '0001_initial')\n"
+    )
+    output = host.ok("adopt(verbosity=1)\n")
+    assert (
+        'boxes.Box names its table with a schema, \'"main"."boxes_box"\'; migrate boxes by hand'
+    ) in output, output
+    assert host.history() == {}
+
+
+def test_a_candidate_whose_dependency_is_unapplied_is_refused_with_its_rows_intact(host: Host) -> None:
+    _shelved(host)
+    host.app("catalog", CATALOG.replace("    # extra", NOTE + "\n    memo = models.TextField(default='')"))
+    host.compose()
+    host.ok("make('catalog', interactive=False, verbosity=0)\n")
+    third = next(path for path in host.history() if "/catalog/migrations/0003_" in path)
+    shelf = host.root / "runtime" / "shelf" / "migrations" / "0001_initial.py"
+    shelf.write_text(shelf.read_text().replace("0002_item_note", Path(third).stem))
+    host.ok(
+        "with connection.cursor() as cursor:\n"
+        "    cursor.execute(\"UPDATE django_migrations SET name = 'old_' || name WHERE app = 'shelf'\")\n"
+    )
+    output = host.ok("adopt('shelf', verbosity=1)\nprint('ROWS', rows('shelf'))\n")
+    assert (
+        f"REFUSED makemigrations --adopt: Migration shelf.0001_initial is applied before its dependency "
+        f"catalog.{Path(third).stem}"
+    ) in output, output
+    assert "Nothing was written or recorded." in output
+    assert "ROWS ['old_0001_initial']" in output
+
+
+def test_adopt_never_prompts(host: Host) -> None:
+    _migrated(host)
+    host.app("catalog", CATALOG.replace("    # extra", NOTE + "\n    stock = models.IntegerField()"))
+    host.compose()
+    result = host.run("adopt(verbosity=1)\n")
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert (
+        "Field 'stock' on model 'item' not migrated: it is impossible to add a non-nullable field"
+    ) in result.stdout + result.stderr
+
+
+def test_a_concurrent_run_is_refused_on_postgresql(tmp_path: Path) -> None:
+    if _postgres() is None:
+        pytest.skip("set DJANGO_COMPOSE_PROVISION_POSTGRES_ENV")
+    import psycopg
+
+    from django_compose.provision import PROVISION_LOCK
+
+    host = Host(tmp_path, "postgresql")
+    try:
+        _migrated(host)
+        host.forget_files()
+        with psycopg.connect(host.url, autocommit=True) as holder:
+            holder.execute("SELECT pg_advisory_lock(%s)", (PROVISION_LOCK,))
+            output = host.ok("adopt(verbosity=1)\nprint('ROWS', rows())\n")
+        assert (
+            "database 'default' is busy: provision or makemigrations --adopt is running on it; "
+            "run again once it has finished"
+        ) in output, output
+        assert "ROWS ['0001_initial', '0002_item_note']" in output
+        assert host.history() == {}
+    finally:
+        host.close()
+
+
+def test_a_file_another_run_wrote_first_is_a_refusal_and_is_kept(host: Host) -> None:
+    _migrated(host)
+    host.forget_files()
+    output = host.ok(
+        "from pathlib import Path\n"
+        "from unittest.mock import patch\n"
+        "from django_compose import migrations\n"
+        "write = migrations.atomic_write\n"
+        "def racing(path, content, **options):\n"
+        "    if Path(path).name == '0001_adopted.py':\n"
+        "        write(path, b'# the other run', **options)\n"
+        "    write(path, content, **options)\n"
+        "with patch.object(migrations, 'atomic_write', racing):\n"
+        "    adopt(verbosity=1)\n"
+        "print('ROWS', rows())\n"
+    )
+    assert "0001_adopted.py was written by another run first; run again." in output, output
+    assert "ROWS ['0001_initial', '0002_item_note']" in output
+    assert host.history() == {"runtime/catalog/migrations/0001_adopted.py": b"# the other run"}
+
+
+def test_lost_files_a_dependent_still_needs_are_a_named_refusal(host: Host) -> None:
+    _shelved(host)
+    host.forget_files("catalog")
+    output = host.ok("adopt(verbosity=1)\n")
+    assert (
+        "The migration files of catalog are gone while shelf still depends on them: restore the files "
+        "of catalog, or remove those of shelf too so that both are adopted."
+    ) in output, output
+    host.forget_files("shelf")
+    output = host.ok("adopt(verbosity=1)\nprint('ROWS', rows(), rows('shelf'))\n")
+    assert (
+        "adopted catalog on database 'default'" in output and "adopted shelf on database 'default'" in output
+    )
+    assert "ROWS ['0001_adopted'] ['0001_adopted']" in output, output

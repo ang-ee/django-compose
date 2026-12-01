@@ -174,33 +174,58 @@ effect of `RunPython`, `RunSQL`, `SeparateDatabaseAndState`, an intended drop or
 custom operation cannot be read back, and those are refused by name: migrate such a
 label by hand. The state those migrations reach is created beside the real tables
 under reference names, in a transaction that is always rolled back, and compared with
-them through Django's introspection: tables, columns, types and sizes, nullability,
-collations, comments, database defaults, primary keys, foreign keys with their
-database `on_delete`, unique, check and index shapes, and each explicit index and
-constraint name. On a match the label's migrations are recorded as applied and its
-other rows removed, listed in the output. On a difference nothing is written or
-recorded:
+them through Django's introspection. On a match the label's migrations are recorded as
+applied and its other rows removed, listed in the output. On a difference nothing is
+written or recorded:
 
 ```text
 makemigrations --adopt: database 'default' differs from the migrations of catalog:
   catalog_item.rank: null_ok False, expected True
-  catalog_item.title: display_size 40, expected 50
+  catalog_item.flags: type bit(3), expected bit(4)
+  catalog_item: constraint CHECK ((rank < 2000)) missing
 ```
 
 Migrate or restore the database to the shape of those migrations, restore the label's
-committed files, or point the host at a database without that history. The comparison
-does not see Python-only field facts, check or partial conditions, expression terms,
-implicit names, rows or sequences, and never reports a table the history does not
-create. A label without managed models has nothing to compare and keeps its rows.
-Other refusals name their remedy: rows no file holds beside rows that match (restore
-the files, or remove the rows explicitly), rows on a database the router does not send
-the label to, history on more than one database, and a backend that cannot roll back
-DDL. An adoption interrupted after writing its file resumes on the next run.
+committed files, or point the host at a database without that history.
+
+| Compared | PostgreSQL | SQLite |
+| --- | --- | --- |
+| Tables, columns, nullability, collations, database defaults, field families | yes | yes |
+| Column types | with modifiers (`format_type`: `varchar(40)`, `numeric(8,2)`, `vector(3)`) | declared type text; no decimal precision or scale |
+| Comments | yes | none exist |
+| Primary keys; foreign-key targets and database `on_delete` | yes | yes |
+| Explicit index and constraint names | yes | yes |
+| Index and constraint definitions: access method, opclasses, expressions, partial conditions, `include`, `nulls_distinct`, check conditions, deferral | yes (`pg_get_indexdef`, `pg_get_constraintdef`) | columns, uniqueness, kind and order only |
+
+No backend compares Python-only field and model facts (defaults, choices, validators,
+`related_name`), implicit index and constraint names, column order, rows, sequences,
+triggers, views or grants, and none reports a table the history does not create. A
+label without managed models has nothing to compare and keeps its rows.
+
+Other refusals name their remedy:
+
+- rows no file holds beside rows that match: restore the files, or remove the rows
+  explicitly;
+- files of a label that another label's files still depend on are gone: restore them,
+  or remove the dependent label's files too so that both are adopted;
+- an app extends the adopted label's models, so its initial migration needs that app's:
+  take the app out of the composition, run again, then add it back;
+- an initial migration needs another label's unwritten change: write and apply it first;
+- rows on a database the router does not send the label to, history on more than one
+  database, a backend that cannot roll back DDL, a table named with a schema, and a
+  build error such as a missing extension type or a lock that does not come within ten
+  seconds.
+
+An adoption interrupted after writing its file resumes on the next run. On PostgreSQL a
+run holds the advisory lock `provision` takes, and refuses at once while another run or a
+provision holds it; on SQLite, a file another run wrote first is a refusal to run again,
+and the files of the run that wrote first are kept.
 
 The adoption needs `CREATE` on the database's schema and briefly locks the tables its
 foreign keys reference. Run it while the host's services are stopped, as the authoring
-job of a host's start-up chain does. `--dry-run` reports what it would adopt, and
-`--check` exits 1 while an adoption is pending.
+job of a host's start-up chain does. `--dry-run` reports what it would adopt, without
+listing the initial migration it would write for those labels, and `--check` exits 1
+while an adoption is pending.
 
 ## Upgrade from the removed prerelease protocol
 

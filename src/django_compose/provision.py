@@ -180,8 +180,12 @@ class ProvisionContext:
 
 
 @contextmanager
-def advisory_lock(connection: BaseDatabaseWrapper) -> Iterator[None]:
-    """Hold a dedicated unpooled physical PostgreSQL session across all steps."""
+def advisory_lock(connection: BaseDatabaseWrapper, *, wait: bool = True) -> Iterator[None]:
+    """Hold a dedicated unpooled physical PostgreSQL session across all steps.
+
+    Provision and history adoption share the lock. Without ``wait`` a lock another session holds
+    refuses at once rather than queueing behind it.
+    """
     if connection.vendor != "postgresql":
         yield
         return
@@ -192,7 +196,15 @@ def advisory_lock(connection: BaseDatabaseWrapper) -> Iterator[None]:
     try:
         physical.autocommit = True
         with physical.cursor() as cursor:
-            cursor.execute("SELECT pg_advisory_lock(%s)", (PROVISION_LOCK,))
+            if wait:
+                cursor.execute("SELECT pg_advisory_lock(%s)", (PROVISION_LOCK,))
+            else:
+                cursor.execute("SELECT pg_try_advisory_lock(%s)", (PROVISION_LOCK,))
+                if not cursor.fetchone()[0]:
+                    raise CommandError(
+                        f"database {connection.alias!r} is busy: provision or makemigrations --adopt "
+                        "is running on it; run again once it has finished"
+                    )
             locked = True
         yield
     finally:
