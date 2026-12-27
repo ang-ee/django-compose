@@ -11,6 +11,19 @@ from django.core.exceptions import ImproperlyConfigured
 
 from django_compose import conf
 
+GROUP = "confapp.components"
+
+
+def components(root, requirements):
+    """Install metadata declaring each app a component that requires the named apps."""
+    for name, required in requirements.items():
+        directory = root / f"{name}-1.0.dist-info"
+        directory.mkdir()
+        requires = "".join(f"Requires-Dist: {dependency}\n" for dependency in required)
+        (directory / "METADATA").write_text(f"Metadata-Version: 2.3\nName: {name}\nVersion: 1.0\n{requires}")
+        (directory / "entry_points.txt").write_text(f"[{GROUP}]\n{name} = {name}\n")
+    importlib.invalidate_caches()
+
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
@@ -83,10 +96,7 @@ def settings(namespace):
     return {'CALLBACK_ORDER': tuple(namespace['ITEMS'])}
 """)
     root = output.parent
-    (root / consumer / "apps.py").write_text(
-        "from django.apps import AppConfig\n"
-        f"class Config(AppConfig):\n    name = {consumer!r}\n    requires_apps = ({dependency!r},)\n"
-    )
+    components(root, {dependency: (), consumer: (dependency,)})
     ns.update(
         INSTALLED_APPS=[consumer],
         VALUE="authored",
@@ -96,7 +106,7 @@ def settings(namespace):
         COMPOSE_ENV_PREFIXES=["TASK_"],
         MIGRATION_MODULES={"retained": None},
     )
-    closure = conf.enabled_apps(ns["INSTALLED_APPS"])
+    closure = conf.enabled_apps(ns["INSTALLED_APPS"], group=GROUP)
     monkeypatch.setenv("TASK_LIMIT", "7")
     monkeypatch.delenv("DJANGO_COMPOSE_MODE")
 
@@ -365,10 +375,14 @@ def test_authored_explicit_roots_survive_dependency_expansion(project, tmp_path)
     dependency = app()
     root = app()
     (tmp_path / root / "apps.py").write_text(f"""from django.apps import AppConfig
-class Chosen(AppConfig):
+class Default(AppConfig):
     name = {root!r}
-    requires_apps = ({dependency!r},)
+    default = True
+class Chosen(Default):
+    default = False
 """)
+    components(tmp_path, {dependency: (), root: (dependency,)})
+    ns["COMPOSE_COMPONENT_GROUP"] = GROUP
     selected = f"{root}.apps.Chosen"
     ns["INSTALLED_APPS"] = (selected,)
     conf.configure(ns)
@@ -712,10 +726,8 @@ def test_configure_retains_resolved_dependencies_without_reactivation(project, m
     app, ns = project
     dependency = app()
     consumer = app()
-    (Path(ns["COMPOSE_OUTPUT_DIR"]).parent / consumer / "apps.py").write_text(
-        "from django.apps import AppConfig\n"
-        f"class Config(AppConfig):\n    name = {consumer!r}\n    requires_apps = ({dependency!r},)\n"
-    )
+    components(Path(ns["COMPOSE_OUTPUT_DIR"]).parent, {dependency: (), consumer: (dependency,)})
+    ns["COMPOSE_COMPONENT_GROUP"] = GROUP
     ns["INSTALLED_APPS"] = [consumer]
     native_enabled_apps = conf.enabled_apps
     calls = []
@@ -759,10 +771,8 @@ def settings(namespace):
         "from django.apps import AppConfig\n"
         f"class ForeignConfig(AppConfig):\n    name = {foreign!r}\n    label = 'custom_foreign'\n"
     )
-    (root / consumer / "apps.py").write_text(
-        "from django.apps import AppConfig\n"
-        f"class ConsumerConfig(AppConfig):\n    name = {consumer!r}\n    requires_apps = ({foreign!r},)\n"
-    )
+    components(root, {foreign: (), consumer: (foreign,)})
+    ns["COMPOSE_COMPONENT_GROUP"] = GROUP
     ns["INSTALLED_APPS"] = [consumer]
     native_create = AppConfig.create
     activations = []

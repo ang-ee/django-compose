@@ -138,7 +138,7 @@ The low-level `enabled_apps(roots, *, group=None)` helper returns an immutable
 `Closure` with ordered native `entries`, native root names, dependency-only
 `required` app names and a read-only `components` mapping from canonical
 distribution names to selected app names. It reads no settings.
-With no group it skips distribution discovery and follows only `requires_apps`;
+With no group it skips distribution discovery and selects only the roots;
 an explicitly empty or invalid group fails. `configure` uses this same helper.
 
 ## Inspect package metadata without importing apps
@@ -235,23 +235,19 @@ extra do not activate merely because that extra's packages happen to be
 installed. Install all dependencies first: a missing active requirement is an
 error.
 
-A selected native config can additionally declare `requires_apps`. This is a
-django-compose contract containing native Django app strings, useful for app
-requirements independent of distribution metadata. For example, an app within
-your project can select auth and contenttypes:
+A distribution's requirements are the only place a component declares what it needs.
+Django apps outside the group, such as auth and contenttypes or a third-party app,
+are the project's to list in `INSTALLED_APPS`:
 
 ```python
-# reports/apps.py
-from django.apps import AppConfig
-
-
-class ReportsConfig(AppConfig):
-    name = "reports"
-    requires_apps = ("django.contrib.auth", "django.contrib.contenttypes")
+INSTALLED_APPS = [
+    "django.contrib.contenttypes",
+    "django.contrib.auth",
+    "shop_reviews.apps.ReviewsConfig",
+]
 ```
 
-These requirements are followed for selected configs even when the app has no
-entry point in the group. Such a **plain root** otherwise has no package-metadata
+Such a **plain root**, with no entry point in the group, has no package-metadata
 activation expansion. An unrelated installed component is never selected solely
 because it shares the group.
 
@@ -261,8 +257,7 @@ reviews package depends on catalog; the root config wins. This still represents
 one app identity, not a second catalog app.
 
 Selection fails on competing providers for one app name, multiple group entry
-points in one distribution, mismatched entry-point keys, conflicting dependency
-configs, duplicate native labels, missing active installed requirements and app
-dependency cycles. No resolver guesses a provider from an import package name.
-See [the reference](SPEC.md#application-selection) for exact return types and
+points in one distribution, mismatched entry-point keys, duplicate native labels,
+missing active installed requirements and app dependency cycles. No resolver guesses
+a provider from an import package name. See [the reference](SPEC.md#application-selection) for exact return types and
 [historical import checks](migrations.md) before removing an installed package.

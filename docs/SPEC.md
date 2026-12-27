@@ -101,7 +101,7 @@ labels. It does not expand dependencies.
 
 The base `django_compose.components.enabled_apps(roots, *, group=None) -> Closure`
 uses a nonempty group for distribution activation. Without a group it skips
-distribution metadata while retaining native `requires_apps` edges. An explicitly
+distribution metadata and the roots are the whole selection. An explicitly
 empty or invalid group fails. Its frozen result has
 `entries: tuple[str, ...]` in dependency order, `roots: tuple[str, ...]` of authored
 root app names, and `required: frozenset[str]` of dependency-only app names.
@@ -113,14 +113,15 @@ Each exact app/config entry is resolved once per call; later calls resolve afres
 Each participating distribution declares exactly one group entry point, keyed
 by native `AppConfig.name`, whose value is a native app/config string. Active
 installed `Requires-Dist` requirements evaluated with `extra=""` select providers
-in the same group. Selected configs' `requires_apps` entries are also followed.
+in the same group; they are the only dependency declaration followed. Other Django
+apps a component uses are the project's to list among its roots.
 Explicit root configs override dependency defaults. A plain root outside the
 group has no metadata-based activation expansion. Installation alone never
 activates a component or an optional extra. A component can contain only resources:
 an importable app package is sufficient, with no custom AppConfig, models or hooks.
 App-less and multi-app components are outside the current selection contract.
 
-Competing providers/configs, invalid entry-point identities, duplicate labels,
+Competing providers, invalid entry-point identities, duplicate labels,
 missing active installed requirements and cycles fail. The selector reads
 installed metadata; it does not install packages or compose settings. See
 [installed components](components.md) for complete package examples.

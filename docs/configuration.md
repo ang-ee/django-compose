@@ -85,9 +85,9 @@ configure(globals())
 ```
 
 `configure` updates the namespace and returns `None`. Use native app names or
-AppConfig paths in `INSTALLED_APPS`. App dependencies use `requires_apps` and,
-optionally, installed metadata selected by `COMPOSE_COMPONENT_GROUP`; see
-[app selection](components.md). Installation alone enables no apps.
+AppConfig paths in `INSTALLED_APPS`, including every Django app your apps use, such
+as auth and contenttypes. `COMPOSE_COMPONENT_GROUP` optionally adds the components
+that installed package metadata requires; see [app selection](components.md). Installation alone enables no apps.
 
 Set any native `MIGRATION_MODULES` overrides before configuring. For example,
 `{"catalog": "catalog.migrations"}` selects source-owned history, while

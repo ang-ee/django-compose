@@ -60,7 +60,7 @@ They do not install packages or read project settings.
 
 | API | Result / purpose |
 | --- | --- |
-| `enabled_apps(roots, *, group=None)` | Immutable `Closure` of dependency-ordered apps; without a group, follow only declared `AppConfig.requires_apps` dependencies |
+| `enabled_apps(roots, *, group=None)` | Immutable `Closure` of dependency-ordered apps; without a group, the roots alone |
 | `inspect_apps(roots, *, group=None, timeout=30.0)` | Detached JSON-compatible `AppSelection` from a fresh interpreter, safe to call from an already running application |
 | `installed_components(group)` | Read-only `InstalledComponents` index of installed native distribution metadata, without importing apps |
 | `index_components(distributions, *, group)` | The same index for supplied `importlib.metadata.Distribution` objects, including separately prepared source metadata |
@@ -88,7 +88,7 @@ loading project settings. It is a **standalone command**, unavailable through
 
 | Declaration / API | Contribution | Guide |
 | --- | --- | --- |
-| `AppConfig.requires_apps` | App dependencies declared for composition | [Selection rules](components.md#dependency-and-configuration-rules) |
+| `pyproject.toml`: entry point, `dependencies` | The component's app and the components it needs | [Selection rules](components.md#dependency-and-configuration-rules) |
 | `autoconfig.py`: `SETTINGS`, `settings(namespace)` | Defaults and additive settings | [App settings](configuration.md#app-settings-contributions) |
 | `AppConfig.compose_provision(context)` | Prepare the database after migrations using `provision.ProvisionContext` and its `call()` helper | [Provisioning](provisioning.md) |
 | `COMPOSE_INTEGRATIONS` | Dotted classes implementing build protocols below | [Build integrations](extensions.md#supported-protocols) |

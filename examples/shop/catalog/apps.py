@@ -5,7 +5,6 @@ from django.apps import AppConfig
 
 class Config(AppConfig):
     name = "catalog"
-    requires_apps = ("django.contrib.contenttypes", "django.contrib.auth")
 
     def ready(self):
         from django.contrib.auth import get_user_model

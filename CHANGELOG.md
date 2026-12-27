@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Remove `AppConfig.requires_apps`. A component declares what it needs in its
+  `pyproject.toml` requirements alone, which `COMPOSE_COMPONENT_GROUP` follows.
+- **Upgrade impact:** breaking. The attribute is no longer read. List the Django apps it
+  selected, such as `django.contrib.auth` and `django.contrib.contenttypes`, in the
+  project's `INSTALLED_APPS`, and express component dependencies as package
+  requirements. Without a group, `INSTALLED_APPS` is the whole selection. See
+  [selection rules](docs/components.md#dependency-and-configuration-rules).
+
 ## 0.1.0.dev15
 
 - Add `makemigrations --adopt`, for a host that authors its own history on every run.

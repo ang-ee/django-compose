@@ -8,8 +8,8 @@ methods to another app's model, contribute settings, and supply optional build
 or startup hooks.
 
 Use it when projects share apps but need different combinations of features.
-Your project selects its root apps in `INSTALLED_APPS`; django-compose includes
-their declared app dependencies. Installing a package alone does not enable it.
+Your project selects its root apps in `INSTALLED_APPS`; django-compose can
+add the component apps their packages require. Installing a package alone does not enable it.
 
 ```text
 installed app packages + project settings → compose → Django models and app configs
