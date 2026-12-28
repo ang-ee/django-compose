@@ -272,7 +272,14 @@ def _require_installed(config: AppConfig, installed: InstalledComponents) -> Non
         package = tomllib.loads(source.read_text(encoding="utf-8")).get("project", {}).get("name")
     except (OSError, ValueError, AttributeError) as error:
         raise ImproperlyConfigured(f"{config.name}: cannot read {source}: {error}") from error
-    if isinstance(package, str) and canonicalize_name(package) not in installed.distributions:
+    if not isinstance(package, str) or canonicalize_name(package) in installed.distributions:
+        return
+    # A distribution of another name may ship the app together with its document.
+    if not any(
+        file.name == source.name and Path(str(distribution.locate_file(file))).resolve() == source.resolve()
+        for distribution in installed.distributions.values()
+        for file in distribution.files or ()
+    ):
         raise ImproperlyConfigured(
             f"{config.name} is enabled from source, but its package {package!r} is not installed. "
             "Add it to the project's dependencies"

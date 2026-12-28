@@ -10,6 +10,10 @@
 - **Upgrade impact:** a Django model signal connected with a declaration as its sender
   now stops startup, because it never fired; use `sender="catalog.Item"`. In a
   declaration, write `super().save()`, because `super(Item, self)` would now recurse.
+  In an artifact hook's `render`, a model imported from the hook's own app is now the
+  generated one.
+- The mypy plugin treats a `concrete` or `inherits` declaration as instantiable, so
+  `Item(title="x")` and passing `Item` as a `type[Model]` type-check.
 - A generated model has the docstring of its declaration, or an empty one when the
   declaration has none, instead of a sentence about composition.
 - Add `django_compose.inheritance`, which finds a model's multi-table children, family,

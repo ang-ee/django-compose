@@ -31,8 +31,16 @@ def _fields(model: type[models.Model]) -> tuple[models.Field[Any, Any], ...]:
     return (*model._meta.local_fields, *model._meta.local_many_to_many, *model._meta.private_fields)
 
 
+def _declaration(model: type[models.Model]) -> type[models.Model]:
+    return declaration_of(model) or model
+
+
 class ModelComposition:
-    """Validated native sources, donors, parent chains, and contributor provenance."""
+    """Validated native sources, donors, parent chains, and contributor provenance.
+
+    Results name declarations. Methods taking a source also accept its generated model,
+    which an imported name holds once models are published.
+    """
 
     def __init__(
         self,
@@ -154,7 +162,7 @@ class ModelComposition:
 
     def parent(self, source: type[models.Model]) -> type[models.Model] | None:
         """Return the immediate concrete parent, or None for a root identity."""
-        return self._parents[source]
+        return self._parents[_declaration(source)]
 
     def donors(self, source: type[models.Model]) -> tuple[type[models.Model], ...]:
         """Return additive donors in native enabled-app and declaration order."""
@@ -162,19 +170,19 @@ class ModelComposition:
 
     def contributed_fields(self, source: type[models.Model]) -> tuple[models.Field[Any, Any], ...]:
         """Return the native fields added by donors, excluding source-owned ancestry."""
-        return tuple(native for native, _ in self._contributions.get(source, ()))
+        return tuple(native for native, _ in self._contributions.get(_declaration(source), ()))
 
     def contributed_field_origins(self, source: type[models.Model]) -> tuple[tuple[str, str], ...]:
         """Return sorted (field name, declaring app name) pairs for owned additions."""
         return tuple(
             (native.name, self._owners[owner])
-            for native, owner in self._contributions.get(source, ())
+            for native, owner in self._contributions.get(_declaration(source), ())
             if owner is not None
         )
 
     def constraint_sources(self, source: type[models.Model]) -> tuple[tuple[type[models.Model], int], ...]:
         """Return one native declaration per constraint, preserving shared ancestry."""
-        return self._constraints[source]
+        return self._constraints[_declaration(source)]
 
     def validate_generated(
         self,

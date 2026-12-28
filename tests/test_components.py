@@ -929,3 +929,14 @@ def test_source_package_document_of_a_plain_app(installed, tmp_path):
     document.write_text("[project\n")
     with pytest.raises(ImproperlyConfigured, match="plain_app: cannot read .*pyproject.toml"):
         enabled_apps((app,), group=GROUP)
+
+
+def test_source_document_shipped_by_a_distribution_of_another_name_is_accepted(installed, tmp_path):
+    app = installed.app("suite_a")
+    (tmp_path / app / "pyproject.toml").write_text('[project]\nname = "suite-a"\n')
+    installed.distribution("suite")
+    importlib.invalidate_caches()
+    with pytest.raises(ImproperlyConfigured, match="'suite-a' is not installed"):
+        enabled_apps((app,), group=GROUP)
+    (tmp_path / "suite-1.0.dist-info/RECORD").write_text("suite_a/__init__.py,,\nsuite_a/pyproject.toml,,\n")
+    assert enabled_apps((app,), group=GROUP).entries == (app,)

@@ -80,13 +80,19 @@ def declaration_of(model: Any) -> type[models.Model] | None:
     return None
 
 
+def _within(module: str, package: str) -> bool:
+    return module == package or module.startswith(package + ".")
+
+
 def publish_models(registry: Apps) -> None:
     """Make each declaration's name in its own app import the generated model.
 
     Runs after every app has loaded its models and before any ``ready()``. The
-    name is replaced in each loaded module of the app that exports it. Another
+    name is replaced in each loaded module of the app that exports it, not in an app
+    nested below it. Another
     name for the declaration, such as a generated module's alias, keeps it.
     """
+    names = tuple(config.name for config in registry.get_app_configs())
     for config in registry.get_app_configs():
         published: dict[type[models.Model], type[models.Model]] = {
             declaration: model
@@ -96,9 +102,12 @@ def publish_models(registry: Apps) -> None:
         if not published:
             continue
         _refuse_declaration_receivers(published)
+        nested = tuple(other for other in names if other.startswith(config.name + "."))
         for name, module in tuple(sys.modules.items()):
-            if not isinstance(module, ModuleType) or not (
-                name == config.name or name.startswith(config.name + ".")
+            if (
+                not isinstance(module, ModuleType)
+                or not _within(name, config.name)
+                or any(_within(name, other) for other in nested)
             ):
                 continue
             exports = vars(module)

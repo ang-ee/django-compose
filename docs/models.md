@@ -136,8 +136,8 @@ that declares them. A helper subclass with no own declaration stays a helper.
 
 ## Use the generated model
 
-Outside `models.py`, import a model from the app that declares it, as in any
-Django project:
+In code that loads after your models, such as views, forms, admin and tests, import a
+model from the app that declares it, as in any Django project:
 
 ```python
 from catalog.models import Item
@@ -163,14 +163,16 @@ name is a project setting, so a reusable app cannot rely on it.
 ### Inside `models.py`
 
 A `models.py` loads before the replacement. A model imported there at the top, or
-declared in the same file, is still the abstract declaration while the file runs:
+declared in the same file, is still the abstract declaration while the file runs. The
+same goes for every module a `models.py` imports, such as `managers.py` or
+`services.py`: a model of another app imported at its top stays abstract there.
 
 | Task | Write | Otherwise |
 | --- | --- | --- |
 | Link to a model | `models.ForeignKey("catalog.Item", ...)` | Django refuses a relation to an abstract class |
 | Use another app's model in a method | Import it inside the method | The name stays abstract, and `Item.objects` raises `AttributeError` |
 | Connect a model signal | `@receiver(post_save, sender="catalog.Item")`, or connect in `AppConfig.ready()` | The receiver would never run, so django-compose refuses to start |
-| Call the parent method | `super().save()` | `super(Item, self).save()` calls itself until Python raises `RecursionError` |
+| Call the parent method | `super().save()` | `super(Item, self).save()` calls itself until Python raises `RecursionError`. So does `Item.save(self)` in an extension of `Item` that imports it inside the method |
 
 The signal check covers Django's own model signals, such as `post_save`. A custom
 `Signal` connected with `sender=Item` at the top of a `models.py` is not detected
@@ -207,8 +209,8 @@ These functions read model metadata and query nothing:
 | `child_accessor(parent, child)` | The attribute name Django uses on a parent row for its direct child row |
 
 - A **proxy** stands for its concrete model and is never listed.
-- An **unmanaged** child is not listed, because Django does not create its table. You
-  can still pass one to the functions below.
+- An **unmanaged** relative is not listed, because Django does not create its table.
+  Managed models below it are. You can still pass an unmanaged model to any function.
 - A model with **several concrete parents** is a child of each, which also makes them
   one family.
 
@@ -234,7 +236,7 @@ already a `Book` is returned as it is.
   always queries, so its filters and database decide the result and prefetched rows are
   ignored. Access policy stays with the caller: without a queryset, none is applied.
 
-`most_derived_row` tries the descendants with the most ancestors first, then by label,
+`most_derived_row` tries the managed descendants with the most ancestors first, then by label,
 with at most one query each. If an item has rows in several branches, the first one
 found is returned.
 

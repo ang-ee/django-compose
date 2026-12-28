@@ -367,6 +367,12 @@ class CompositionPlugin(NewSemanalDjangoPlugin):
                 return
             ctx.api.add_plugin_dependency(make_trigger(parent_name))
         native(ctx)
+        if ctx.cls.fullname in self.django_context.members:
+            # The name imports the concrete generated model, so it can be instantiated.
+            for name in ("DoesNotExist", "NotUpdated", "MultipleObjectsReturned"):
+                symbol = ctx.cls.info.names.get(name)
+                if symbol is not None and symbol.plugin_generated and isinstance(symbol.node, Var):
+                    symbol.node.is_abstract_var = False
         runtime = self.django_context.get_model_class_by_fullname(ctx.cls.fullname)
         modules = {ctx.cls.info.module_name}
         if runtime is not None:

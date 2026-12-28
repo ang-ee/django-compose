@@ -7,7 +7,7 @@ A proxy stands for its concrete model and is never returned as a relative.
 
 from __future__ import annotations
 
-from collections.abc import Container, Iterator
+from collections.abc import Container, Iterable, Iterator
 from typing import Any, cast
 
 from django.core.exceptions import ImproperlyConfigured
@@ -38,36 +38,49 @@ def _child_relation(parent: type[models.Model], child: type[models.Model]) -> mo
     return None if link is None else cast(models.OneToOneRel, link.remote_field)
 
 
+def _children(model: type[models.Model]) -> set[type[models.Model]]:
+    """Return every model whose own parent link points at ``model``, unmanaged ones included."""
+    parent = _concrete(model)
+    return {
+        child
+        for relation in parent._meta.get_fields(include_hidden=True)
+        if isinstance(relation, models.OneToOneRel)
+        and (child := relation.related_model)._meta.parents.get(parent) is relation.field
+    }
+
+
+def _listed(found: Iterable[type[models.Model]]) -> tuple[type[models.Model], ...]:
+    return tuple(
+        sorted((model for model in found if model._meta.managed), key=lambda model: model._meta.label_lower)
+    )
+
+
 def concrete_children[T: models.Model](model: type[T]) -> tuple[type[T], ...]:
     """Return the models whose own parent link points at ``model``, in label order.
 
     A model with several concrete parents is a child of each. Unmanaged children are
     left out, because Django does not create their tables.
     """
-    parent = _concrete(model)
-    children = {
-        child
-        for relation in parent._meta.get_fields(include_hidden=True)
-        if isinstance(relation, models.OneToOneRel)
-        and (child := relation.related_model)._meta.managed
-        and child._meta.parents.get(parent) is relation.field
-    }
-    return cast(tuple[type[T], ...], tuple(sorted(children, key=lambda child: child._meta.label_lower)))
+    return cast(tuple[type[T], ...], _listed(_children(model)))
 
 
 def concrete_family(model: type[models.Model]) -> tuple[type[models.Model], ...]:
     """Return ``model`` and every model that parent links connect to it, in label order.
 
     The family holds ancestors, descendants and siblings, and any other parents of those.
+    Other unmanaged models are left out, but models beyond them are found.
     """
-    family = {_concrete(model)}
-    pending = list(family)
+    start = _concrete(model)
+    family = {start}
+    pending = [start]
     while pending:
         member = pending.pop()
-        found = {*member._meta.parents, *concrete_children(member)} - family
+        found = {*member._meta.parents, *_children(member)} - family
         family |= found
         pending.extend(found)
-    return tuple(sorted(family, key=lambda member: member._meta.label_lower))
+    return tuple(
+        sorted({start, *_listed(family)}, key=lambda member: member._meta.label_lower),
+    )
 
 
 def nearest_ancestor(
@@ -118,8 +131,13 @@ def child_row[T: models.Model](
             return row
         relation = _child_relation(type(row), child)
         if relation is not None and not relation.hidden and relation.is_cached(row):
-            return cast("T | None", relation.get_cached_value(row))
-        queryset = child._base_manager.db_manager(hints={"instance": row}).all()
+            cached = relation.get_cached_value(row)
+            # A cached row is of the concrete child, which a proxy child is not.
+            if cached is None or isinstance(cached, child):
+                return cached
+        queryset = (
+            child._base_manager.db_manager(hints={"instance": row}).all().fetch_mode(row._state.fetch_mode)
+        )
     elif _concrete(queryset.model) is not _concrete(child):
         raise ImproperlyConfigured(
             f"Expected a queryset of {child._meta.label}, got one of {queryset.model._meta.label}"
@@ -140,18 +158,17 @@ def child_row[T: models.Model](
 def most_derived_row[T: models.Model](row: T) -> T:
     """Return the existing row furthest down the inheritance tree from ``row``, or ``row``.
 
-    Descendants are tried by falling number of concrete ancestors, then by label, one
+    Managed descendants are tried by falling number of concrete ancestors, then by label, one
     query each, so the first found wins when several branches hold a row.
     """
     descendants: set[type[models.Model]] = set()
     pending: list[type[models.Model]] = [type(row)]
     while pending:
-        found = set(concrete_children(pending.pop())) - descendants
+        found = _children(pending.pop()) - descendants
         descendants |= found
         pending.extend(found)
-    for model in sorted(
-        descendants, key=lambda model: (-sum(1 for _ in _ancestors(model)), model._meta.label_lower)
-    ):
+    # Sorting is stable, so models with equally many ancestors stay in label order.
+    for model in sorted(_listed(descendants), key=lambda model: -sum(1 for _ in _ancestors(model))):
         if (child := child_row(row, model)) is not None:
             return cast(T, child)
     return row

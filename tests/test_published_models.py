@@ -183,3 +183,52 @@ assert Base.__doc__ == Checklist.__doc__ == ""
 """,
         )
     )
+
+
+def test_a_nested_app_keeps_its_own_imports(host: Path) -> None:
+    nested = host / "notes/extra"
+    nested.mkdir()
+    (nested / "__init__.py").write_text("")
+    (nested / "models.py").write_text("from notes.models import Note\n")
+    settings = host / "settings.py"
+    settings.write_text(settings.read_text().replace('"reviews"]', '"reviews", "notes.extra"]'))
+    successful(invoke(host, "compose"))
+    successful(
+        invoke(
+            host,
+            script=SETUP
+            + """
+import notes.extra.models, notes.models
+from django_compose.models import declaration_of
+assert notes.extra.models.Note is declaration_of(notes.models.Note)
+""",
+        )
+    )
+
+
+def test_an_artifact_hook_can_query_the_composition_by_an_imported_model(host: Path) -> None:
+    (host / "notes/integration.py").write_text("""from pathlib import Path
+from notes.models import Checklist, Note
+Declared = Note
+class Export:
+    phase = "models"
+    external_root = "export"
+    def render(self, composition, models):
+        assert Note is not Declared
+        assert composition.parent(Checklist) is Declared
+        for query in ("parent", "donors", "contributed_fields", "contributed_field_origins",
+                "constraint_sources"):
+            assert getattr(composition, query)(Note) == getattr(composition, query)(Declared)
+        assert composition.contributed_field_origins(Note) == (("rating", "reviews"),)
+        return {Path("export/done.txt"): b"done"}
+""")
+    settings = host / "settings.py"
+    settings.write_text(
+        settings.read_text().replace(
+            "configure(globals())",
+            'COMPOSE_INTEGRATIONS = ("notes.integration.Export",)\n'
+            'COMPOSE_EXTERNAL_ARTIFACT_ROOTS = ("export",)\nconfigure(globals())',
+        )
+    )
+    successful(invoke(host, "compose"))
+    assert (host / "runtime/export/done.txt").read_text() == "done"

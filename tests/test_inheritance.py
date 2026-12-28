@@ -27,6 +27,14 @@ class Silent(Party):
 class External(Party):
     class Meta:
         managed = False
+class Legacy(Party):
+    class Meta:
+        managed = False
+class Leaf(Legacy):
+    pass
+class PersonProxy(Person):
+    class Meta:
+        proxy = True
 class Asset(models.Model):
     asset_id = models.AutoField(primary_key=True)
 class Fund(Party, Asset):
@@ -53,6 +61,9 @@ from django_compose.inheritance import (child_accessor, child_row, concrete_chil
 from shop.models import *
 for alias in connections:
     call_command("migrate", run_syncdb=True, verbosity=0, database=alias)
+    # Rows of its managed child need the table that Django leaves to the project.
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Legacy)
 def queries(function):
     with CaptureQueriesContext(connection) as captured:
         result = function()
@@ -84,10 +95,13 @@ def metadata():
     assert concrete_children(Company) == (Branch,)
     assert concrete_children(Asset) == (Fund,)
     assert concrete_children(Branch) == concrete_children(Alone) == ()
-    family = (Asset, Branch, Company, Fund, Party, Person, Silent)
+    # Unmanaged models are not listed, but the managed one below Legacy is found.
+    family = (Asset, Branch, Company, Fund, Leaf, Party, Person, Silent)
     for member in (*family, PartyProxy):
         assert concrete_family(member) == family
     assert concrete_family(Alone) == (Alone,)
+    assert concrete_children(Legacy) == (Leaf,)
+    assert set(concrete_family(Legacy)) == {Legacy, *family}
     assert nearest_ancestor(Branch, {Party, Company}) is Company
     assert nearest_ancestor(Branch, {Party, Branch}) is Branch
     assert nearest_ancestor(Fund, {Asset, Party}) is Party
@@ -145,7 +159,9 @@ assert queries(lambda: child_row(absent, Person)) == (None, 1)
 for loaded in (Party.objects.select_related("person"), Party.objects.prefetch_related("person")):
     row, other = loaded.order_by("-name")
     assert queries(lambda: child_row(row, Person)) == (row.person, 0)
-    assert queries(lambda: child_row(other, Person))[0] is None
+    assert queries(lambda: child_row(other, Person)) == (None, 0)
+    # The cached row is a Person, so a proxy of it needs a query.
+    assert type(child_row(row, PersonProxy)) is PersonProxy
 row = Party.objects.select_related("person").get(name="p")
 assert queries(lambda: child_row(row, Person, queryset=Person.objects.exclude(name="p"))) == (None, 1)
 assert queries(lambda: child_row(row, Person, queryset=Person.objects.all()))[1] == 1
@@ -160,6 +176,9 @@ row = Party.objects.using("other").get()
 child = child_row(row, Person)
 assert (child._state.db, child.name) == ("other", "other")
 assert most_derived_row(row)._state.db == "other"
+from django.db.models import FETCH_RAISE
+row = Party.objects.using("other").fetch_mode(FETCH_RAISE).get()
+assert child_row(row, Person)._state.fetch_mode is FETCH_RAISE
 child = child_row(row, Person, queryset=Person.objects.using("default"))
 assert (child._state.db, child.name) == ("default", "default")
 """)
@@ -179,6 +198,8 @@ both = Party.objects.create(name="both")
 Silent(base=both, name="both").save()
 Person(party_ptr=both, name="both").save()
 assert type(most_derived_row(both)) is Person
+leaf = Leaf.objects.create(name="leaf")
+assert most_derived_row(Party.objects.get(name="leaf")) == leaf
 alone = Party.objects.create(name="alone")
 assert most_derived_row(alone) is alone
 """)

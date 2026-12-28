@@ -92,7 +92,8 @@ effective names using Django's interpolation rules.
 `parent(source)`, `contributed_fields(source)` and
 `contributed_field_origins(source)`. Generated models expose
 `compose_contributed_field_origins` as sorted `(field_name, declaring_app_name)`
-pairs. See [model examples](models.md) for usage.
+pairs. The methods taking a source also accept its generated model. See
+[model examples](models.md) for usage.
 
 `django_compose.inheritance` reads Django's multi-table inheritance metadata and rows for
 any loaded model. Its [guide](models.md#find-a-models-children-and-parents) states the
@@ -130,8 +131,14 @@ App-less and multi-app components are outside the current selection contract.
 
 With a group, a root without a provider whose app directory holds a `pyproject.toml`
 naming a `[project]` that is not installed fails, naming the package; an unreadable
-document fails too. An installed project outside the group, and a document without a
-project name, leave it an ordinary Django app. Parent directories are not searched.
+document fails too. An installed project outside the group, a document that another
+installed distribution records as its file, and one without a project name leave it an
+ordinary Django app. Parent directories are not searched.
+
+`sources.distribution_file(distribution, name, *, project=None) -> Path` returns the
+file `RECORD` lists as `name`. When an editable install does not list it, it returns
+`project`, by default `name`, in the PEP 610 project directory. An absent file, or a path
+that is absolute or contains `..`, raises `ImproperlyConfigured`. Nothing is imported.
 
 Competing providers, invalid entry-point identities, duplicate labels,
 missing active installed requirements and cycles fail. The selector reads
@@ -355,7 +362,8 @@ hooks, and finalizes in the final `ready()` callback:
 After every app has loaded its models and before any `ready()` callback, in both
 serving and build modes, each `concrete` or `inherits` declaration's name is
 replaced by its generated model in every loaded module of the declaring app that
-exports it under that name. Builds do this after emission, so the compiler reads
+exports it under that name; a module of an app nested in another app's package belongs
+to the nested app. Builds do this after emission, so the compiler reads
 the authored declarations. Extensions, helpers and names in other apps' modules are
 unchanged. A Django model signal already connected with a declaration as its sender
 raises `ImproperlyConfigured`. See

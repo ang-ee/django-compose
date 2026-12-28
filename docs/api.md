@@ -49,7 +49,7 @@ fields, managers and methods. Its class keywords express composition intent:
 | `demands="catalog.Item"` | Require a concrete ancestor in descendants | [Ancestor requirement](models.md#demand-a-concrete-ancestor) |
 
 `concrete`, `extends` and `inherits` are mutually exclusive; only `demands`
-propagates through abstract bases. Use [Django's app registry and lazy relations](models.md#use-the-generated-model-and-lazy-relations)
+propagates through abstract bases. Use [Django's app registry and lazy relations](models.md#use-the-generated-model)
 to work with generated models. See [model contracts](SPEC.md#model-declarations)
 for ordering and collision rules.
 

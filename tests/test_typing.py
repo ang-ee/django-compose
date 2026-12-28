@@ -758,3 +758,34 @@ def test_model_assigned_from_a_factory_keeps_its_authored_declaration(tmp_path):
     for _cache in ("cold", "warm"):
         result = check(config, env, declarations, consumer)
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_imported_declaration_is_a_concrete_class_to_consumers(tmp_path):
+    config, env = host(tmp_path)
+    meta = "    class Meta:\n        abstract = True\n"
+    (tmp_path / "modelapp/donors.py").write_text("")
+    (tmp_path / "modelapp/models.py").write_text(
+        "from django.db import models\nfrom django_compose.models import Composable\n"
+        f"class Helper(models.Model):\n{meta}"
+        f"class Item(Composable, concrete=True):\n    title = models.CharField(max_length=20)\n{meta}"
+        "class Rating(Composable, extends='modelapp.Item'):\n"
+        f"    rating = models.IntegerField(default=1)\n{meta}"
+        f"class Digital(Composable, inherits='modelapp.Item'):\n    url = models.TextField()\n{meta}"
+    )
+    consumer = tmp_path / "consumer.py"
+    consumer.write_text(
+        "from typing import assert_type\n"
+        "from django_compose.inheritance import child_row, concrete_children, most_derived_row\n"
+        "from modelapp.models import Digital, Helper, Item\n"
+        "item = Item(title='a', rating=2)\nassert_type(item.rating, int)\n"
+        "Digital(title='a', url='b')\n"
+        "assert_type(child_row(item, Digital), Digital | None)\n"
+        "assert_type(most_derived_row(item), Item)\n"
+        "assert_type(concrete_children(Item), tuple[type[Item], ...])\n"
+        "try:\n    pass\nexcept Item.DoesNotExist:\n    pass\n"
+        "Helper()  # type: ignore[abstract]\n"
+    )
+    config.write_text(config.read_text().replace("[mypy]\n", "[mypy]\nwarn_unused_ignores = True\n", 1))
+    for _cache in ("cold", "warm"):
+        result = check(config, env, consumer)
+        assert result.returncode == 0, result.stdout + result.stderr

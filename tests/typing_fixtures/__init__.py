@@ -138,6 +138,7 @@ def check(entity: Entity, child: Child, link: Link, required: Required, grandchi
     assert_type(grandchild.title, str)
     assert_type(grandchild.ancestor_title(), str)
     assert_type(grandchild.clone(), Grandchild)
+    assert_type(Grandchild(title="new", rank=1), Grandchild)
     assert_type(entity.clone(), Entity)
     assert_type(child.clone(), Child)
     assert_type(Entity.make(), Entity)
@@ -214,7 +215,7 @@ def check(entity: Entity, child: Child, link: Link, required: Required, grandchi
     ExplicitChild._base_manager.label()
     ExplicitChild._default_manager.label()
     Ordinary.objects.get().count = {}
-    Grandchild()
+    Required()
 """
 
 RUNTIME_MODELS = """
