@@ -12,6 +12,9 @@
   declaration, write `super().save()`, because `super(Item, self)` would now recurse.
   In an artifact hook's `render`, a model imported from the hook's own app is now the
   generated one.
+- `extends` also takes an abstract base class, as in `extends=BaseModel`, to extend every
+  composed model whose declaration inherits from it. See
+  [extend every model with a shared base](docs/models.md#extend-every-model-with-a-shared-base).
 - The mypy plugin treats a `concrete` or `inherits` declaration as instantiable, so
   `Item(title="x")` and passing `Item` as a `type[Model]` type-check.
 - A generated model has the docstring of its declaration, or an empty one when the

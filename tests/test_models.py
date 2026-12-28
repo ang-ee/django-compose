@@ -661,6 +661,8 @@ assert ("coreapp", "helper") not in state.models
         ('extends="coreapp.Parent", inherits="coreapp.Parent"', "mutually exclusive"),
         ('inherits="invalid"', "requires an 'app_label.Model'"),
         ('extends="invalid"', "requires an 'app_label.Model'"),
+        ("extends=models.Model", "or an abstract model class"),
+        ("extends=int", "or an abstract model class"),
         ('mixin_for="coreapp.Parent"', "takes no keyword arguments"),
         ('must_inherit="coreapp.Parent"', "takes no keyword arguments"),
         ("demands=7", "requires an 'app_label.Model'"),
@@ -845,3 +847,181 @@ assert apps.get_model("coreapp", "Leaf")._meta.get_field("extra").default == 1
     )
     if not valid:
         assert "coreapp.Leaf demands ancestor 'coreapp.parent' through extraapp.Required" in result.stderr
+
+
+SHARED_BASE = """
+class Base(Composable):
+    def save(self, *args, **kwargs):
+        self.trace = [*getattr(self, "trace", []), "base"]
+        super().save(*args, **kwargs)
+    class Meta:
+        abstract = True
+"""
+NOTES = """
+from baseapp.models import Base
+class Note(Base, concrete=True):
+    title = models.CharField(max_length=30)
+    def save(self, *args, **kwargs):
+        self.trace = [*getattr(self, "trace", []), "note"]
+        super().save(*args, **kwargs)
+    class Meta:
+        abstract = True
+        ordering = ["title"]
+class Page(Composable, inherits="notes.Note"):
+    class Meta:
+        abstract = True
+class Chapter(Base, inherits="notes.Page"):
+    def save(self, *args, **kwargs):
+        self.trace = [*getattr(self, "trace", []), "chapter"]
+        super().save(*args, **kwargs)
+    class Meta:
+        abstract = True
+class Plain(Composable, concrete=True):
+    class Meta:
+        abstract = True
+class Special(Base, inherits="notes.Plain"):
+    class Meta:
+        abstract = True
+class NoteExtra(Composable, extends="notes.Note"):
+    class Meta:
+        abstract = True
+"""
+GUARDS = """
+from baseapp.models import Base
+class Policy(Base, concrete=True):
+    class Meta:
+        abstract = True
+class Guard(Composable, extends=Base):
+    owner = models.CharField(max_length=30, default="me")
+    def save(self, *args, **kwargs):
+        self.trace = [*getattr(self, "trace", []), "guard"]
+        super().save(*args, **kwargs)
+    class Meta:
+        abstract = True
+        constraints = [
+            models.CheckConstraint(condition=~models.Q(owner=""), name="%(app_label)s_%(class)s_owned")
+        ]
+class AnyModel(Composable, extends=Composable):
+    class Meta:
+        abstract = True
+class Unused(Composable):
+    class Meta:
+        abstract = True
+class Nothing(Composable, extends=Unused):
+    class Meta:
+        abstract = True
+"""
+
+
+def test_extension_of_a_base_class_reaches_every_model_inheriting_from_it(tmp_path):
+    run_host(
+        tmp_path,
+        {
+            "baseapp": SHARED_BASE,
+            "notes": NOTES,
+            "guards": GUARDS,
+            "late": """
+from baseapp.models import Base
+class Late(Composable, extends=Base):
+    class Meta:
+        abstract = True
+""",
+        },
+        """
+composition = ModelComposition.discover(apps.get_app_configs())
+names = {
+    label: [donor.__name__ for donor in composition.donors(source)]
+    for label, source in composition.models_by_label.items()
+}
+assert names == {
+    # Extensions of a base in selected-app order, then those naming the model.
+    "notes.note": ["Guard", "AnyModel", "Late", "NoteExtra"],
+    # Each child inherits what an ancestor already has, at any depth.
+    "notes.page": [],
+    "notes.chapter": [],
+    "notes.plain": ["AnyModel"],
+    "notes.special": ["Guard", "Late"],
+    "guards.policy": ["Guard", "AnyModel", "Late"],
+}, names
+emit_models(composition)
+Note, Page, Chapter, Special, Policy = (
+    apps.get_model(label)
+    for label in ("notes.Note", "notes.Page", "notes.Chapter", "notes.Special", "guards.Policy")
+)
+assert Note._meta.ordering == ["title"]
+assert Note.compose_contributed_field_origins == (("owner", "guards"),)
+assert Page.compose_contributed_field_origins == Chapter.compose_contributed_field_origins == ()
+assert Page._meta.get_field("owner").model is Note
+assert Special._meta.get_field("owner").model is Special
+assert [c.name for c in Note._meta.constraints] == ["notes_note_owned"]
+assert [c.name for c in Policy._meta.constraints] == ["guards_policy_owned"]
+from django.core.checks import run_checks
+assert not [message for message in run_checks() if message.id.startswith("models.")]
+from django.db import connection
+with connection.schema_editor() as schema:
+    for label in ("notes.Note", "notes.Page", "notes.Chapter"):
+        schema.create_model(apps.get_model(label))
+note = Note(title="a")
+note.save()
+assert note.trace == ["guard", "note", "base"], note.trace
+# A child's own method precedes the extension, which comes with its parent.
+chapter = Chapter(title="b")
+chapter.save()
+assert chapter.trace == ["chapter", "guard", "note", "base"], chapter.trace
+""",
+    )
+
+
+def test_removing_the_extending_app_leaves_nothing_of_its_base_extension(tmp_path):
+    run_host(
+        tmp_path,
+        {"baseapp": SHARED_BASE, "notes": NOTES},
+        """
+composition = ModelComposition.discover(apps.get_app_configs())
+emit_models(composition)
+Note = apps.get_model("notes", "Note")
+assert [donor.__name__ for donor in composition.donors(Note)] == ["NoteExtra"]
+assert not hasattr(Note, "owner") and Note.compose_contributed_field_origins == ()
+""",
+    )
+
+
+@pytest.mark.parametrize("declared", ["Composable, concrete=True", "models.Model"])
+def test_extending_a_model_by_its_class_names_the_reference_to_use(tmp_path, declared):
+    abstract = "True" if "Composable" in declared else "False"
+    result = run_host(
+        tmp_path,
+        {
+            "coreapp": f"""
+class Item({declared}):
+    class Meta:
+        abstract = {abstract}
+class Extra(Composable, extends=Item):
+    class Meta:
+        abstract = True
+"""
+        },
+        "",
+        success=False,
+    )
+    assert "to extend this model, use extends='coreapp.Item'" in result.stderr
+
+
+def test_field_collision_from_a_base_extension_names_the_model(tmp_path):
+    result = run_host(
+        tmp_path,
+        {
+            "baseapp": SHARED_BASE,
+            "notes": NOTES,
+            "extraapp": """
+from baseapp.models import Base
+class Titled(Composable, extends=Base):
+    title = models.TextField()
+    class Meta:
+        abstract = True
+""",
+        },
+        "ModelComposition.discover(apps.get_app_configs())",
+        success=False,
+    )
+    assert "notes.Note composes field attribute 'title' twice" in result.stderr

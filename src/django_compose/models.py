@@ -22,13 +22,15 @@ class Composable(models.Model):
 
     ``concrete``, ``extends`` and ``inherits`` are mutually exclusive and
     apply only to the class declaring them. ``inherits`` implies concrete.
+    ``extends`` names one model, or takes an abstract base class to extend every
+    composed model whose declaration inherits from it.
     ``demands`` applies through the complete MRO and combines with any
     declaration. Every source and mixin must explicitly remain abstract using
     native Meta. Factories may pass the same keywords to ``type()``.
     """
 
     compose_concrete: ClassVar[bool] = False
-    compose_extends: ClassVar[str | None] = None
+    compose_extends: ClassVar[str | type[models.Model] | None] = None
     compose_inherits: ClassVar[str | None] = None
     compose_demands: ClassVar[str | None] = None
 
@@ -39,7 +41,7 @@ class Composable(models.Model):
         cls,
         *,
         concrete: bool = _UNSET,
-        extends: str | None = None,
+        extends: str | type[models.Model] | None = None,
         inherits: str | None = None,
         demands: str | None = None,
         **kwargs: Any,
@@ -59,6 +61,9 @@ class Composable(models.Model):
         ):
             if value is None:
                 continue
+            if name == "extends" and isinstance(value, type):
+                cls.compose_extends = _shared_base(identity, value)
+                continue
             if isinstance(value, str):
                 try:
                     label, model = make_model_tuple(value)
@@ -68,6 +73,20 @@ class Composable(models.Model):
                 except ValueError:
                     pass
             raise ImproperlyConfigured(f"{identity}: {name} requires an 'app_label.Model' reference")
+
+
+def _shared_base(identity: str, value: type) -> type[models.Model]:
+    """Return an abstract model class that ``extends`` may take, refusing one that is a model itself."""
+    if not issubclass(value, models.Model) or value is models.Model:
+        raise ImproperlyConfigured(
+            f"{identity}: extends requires an 'app_label.Model' reference or an abstract model class"
+        )
+    if not value._meta.abstract or vars(value).get("compose_concrete"):
+        raise ImproperlyConfigured(
+            f"{identity}: extends takes a class only for an abstract base; "
+            f"to extend this model, use extends={value._meta.label!r}"
+        )
+    return value
 
 
 def declaration_of(model: Any) -> type[models.Model] | None:

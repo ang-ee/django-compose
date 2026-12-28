@@ -96,7 +96,7 @@ class CompositionContext(DjangoContext):
         self.static_names: dict[type[models.Model], str] = {}
         self.parents: dict[str, str] = {}
         self.required_ancestors: dict[type[models.Model], type[models.Model]] = {}
-        self.fields: dict[str, tuple[str, tuple[str, ...]]] = {}
+        self.fields: dict[str, dict[str, tuple[str, ...]]] = {}
         self.members: dict[str, dict[str, _Member]] = {}
         self.dependencies: dict[str, set[str]] = {}
 
@@ -116,13 +116,16 @@ class CompositionContext(DjangoContext):
             donors = composition.donors(source)
             for donor in donors:
                 donor_name = helpers.get_class_fullname(donor)
-                self.composed[donor_name] = concrete
-                self.parents[donor_name] = name
-                self.fields[donor_name] = (
-                    name,
-                    tuple(
-                        field.name for field in composition.contributed_fields(source) if field.model is donor
-                    ),
+                target = vars(donor)["compose_extends"]
+                if isinstance(target, type):
+                    # It serves many models, so it stays abstract and knows only their shared base.
+                    self.parents[donor_name] = helpers.get_class_fullname(target)
+                    self.dependencies.setdefault(donor.__module__, set()).add(source.__module__)
+                else:
+                    self.composed[donor_name] = concrete
+                    self.parents[donor_name] = name
+                self.fields.setdefault(donor_name, {})[name] = tuple(
+                    field.name for field in composition.contributed_fields(source) if field.model is donor
                 )
             selected: dict[str, _Member] = {}
             self.members[name] = selected
@@ -381,11 +384,14 @@ class CompositionPlugin(NewSemanalDjangoPlugin):
             for _name, model in sorted(self.django_context.model_modules.get(module_name, {}).items()):
                 if model not in self.django_context.static_names:
                     self.project_model(ctx, model)
-        contribution = self.django_context.fields.get(ctx.cls.fullname)
-        if contribution:
-            target_name, fields = contribution
+        for target_name, fields in self.django_context.fields.get(ctx.cls.fullname, {}).items():
             target = self.lookup_fully_qualified(target_name)
-            assert target is not None and isinstance(target.node, TypeInfo)
+            if target is None or not isinstance(target.node, TypeInfo) or not target.node.mro:
+                if ctx.api.final_iteration:
+                    ctx.api.fail(f"Unresolved composition target {target_name}", ctx.cls)
+                else:
+                    ctx.api.defer()
+                continue
             for name in fields:
                 symbol = ctx.cls.info.get(name)
                 if symbol is None:

@@ -789,3 +789,50 @@ def test_imported_declaration_is_a_concrete_class_to_consumers(tmp_path):
     for _cache in ("cold", "warm"):
         result = check(config, env, consumer)
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("place", ["before", "after", "other app"])
+def test_extension_of_a_base_class_types_every_model_it_reaches(tmp_path, place):
+    config, env = host(tmp_path)
+    meta = "    class Meta:\n        abstract = True\n"
+    imports = "from typing import Self\nfrom django.db import models\n"
+    imports += "from django_compose.models import Composable\n"
+    donor = (
+        "class Guard(Composable, extends=Base):\n    owner = models.CharField(max_length=30)\n"
+        "    def allowed(self) -> bool:\n        return self.base_label() == self.owner\n"
+        f"    def itself(self) -> Self:\n        return self\n{meta}"
+    )
+    sources = (
+        f"class Note(Base, concrete=True):\n    title = models.CharField(max_length=20)\n{meta}"
+        f"class Page(Composable, inherits='modelapp.Note'):\n    number = models.IntegerField()\n{meta}"
+        f"class Task(Base, concrete=True):\n    done = models.BooleanField()\n{meta}"
+        f"class Plain(Composable, concrete=True):\n    size = models.IntegerField()\n{meta}"
+    )
+    (tmp_path / "modelapp/donors.py").write_text("")
+    (tmp_path / "modelapp/models.py").write_text(
+        imports
+        + f"class Base(Composable):\n    def base_label(self) -> str:\n        return 'base'\n{meta}"
+        + {"before": donor + sources, "after": sources + donor, "other app": sources}[place]
+    )
+    if place == "other app":
+        (tmp_path / "guards").mkdir()
+        (tmp_path / "guards/__init__.py").write_text("")
+        (tmp_path / "guards/models.py").write_text(imports + "from modelapp.models import Base\n" + donor)
+        authored = tmp_path / "authored.py"
+        authored.write_text(authored.read_text().replace("['modelapp']", "['modelapp', 'guards']"))
+    consumer = tmp_path / "consumer.py"
+    consumer.write_text(
+        "from typing import assert_type\nfrom modelapp.models import Note, Page, Plain, Task\n"
+        "def use(note: Note, page: Page, task: Task, plain: Plain) -> None:\n"
+        "    assert_type(note.owner, str)\n    assert_type(task.owner, str)\n"
+        "    assert_type(page.owner, str)\n    assert_type(note.allowed(), bool)\n"
+        "    assert_type(note.itself(), Note)\n    assert_type(task.itself(), Task)\n"
+        "    assert_type(page.itself(), Page)\n    assert_type(note.itself().title, str)\n"
+        "    assert_type(Task.objects.get(owner='me').done, bool)\n"
+        "    plain.owner  # type: ignore[attr-defined]\n"
+        "    task.title  # type: ignore[attr-defined]\n"
+    )
+    config.write_text(config.read_text().replace("[mypy]\n", "[mypy]\nwarn_unused_ignores = True\n", 1))
+    for _cache in ("cold", "warm"):
+        result = check(config, env, consumer)
+        assert result.returncode == 0, result.stdout + result.stderr

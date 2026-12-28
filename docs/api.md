@@ -45,6 +45,7 @@ fields, managers and methods. Its class keywords express composition intent:
 | --- | --- | --- |
 | `concrete=True` | Generate a concrete model identity and table | [Own identity](models.md#give-a-model-its-own-identity) |
 | `extends="catalog.Item"` | Contribute fields and behavior to another model | [Extension](models.md#extend-that-model-in-another-app) |
+| `extends=BaseModel` | Contribute them to every model inheriting from an abstract base | [Shared base](models.md#extend-every-model-with-a-shared-base) |
 | `inherits="catalog.Item"` | Generate a multi-table child; concrete is implied | [Child model](models.md#create-a-child-with-its-own-table) |
 | `demands="catalog.Item"` | Require a concrete ancestor in descendants | [Ancestor requirement](models.md#demand-a-concrete-ancestor) |
 

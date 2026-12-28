@@ -62,6 +62,38 @@ optional app contribute to a shared model without editing the app that defines
 it. It differs from putting a ForeignKey to an independent `Rating` model: here
 the rating is a column on each item.
 
+### Extend every model with a shared base
+
+`extends` also takes an abstract base class itself. The extension then reaches every
+composed model, in every selected app, whose declaration inherits from that class:
+
+```python
+from django.db import models
+from django_compose.models import Composable
+from shared.models import BaseModel
+
+
+class Owned(Composable, extends=BaseModel):
+    owner = models.CharField(max_length=100, blank=True)
+
+    class Meta:
+        abstract = True
+```
+
+- An extension of a base comes before the extensions that name the model, and both come
+  before the model's own declaration. Its `save()` therefore runs first.
+- A child declared with `inherits` does not get the extension again when its concrete
+  parent, or a parent further up, already has it. It inherits it from that parent, so a
+  method the child's own declaration or its own extensions define runs **before** the
+  extension's. A rule the extension enforces in `save()` is skipped when a child's
+  `save()` does not call `super()`.
+- Fields and constraints are added to each model reached, so each gets a migration. Use
+  `%(app_label)s` and `%(class)s` in constraint names and in a relation's `related_name`.
+- A base that no selected model inherits from is accepted and adds nothing. Without the
+  app declaring the extension, nothing of it remains in the generated models.
+- `extends=Composable` reaches every composed model. A class that is itself a model is
+  refused: name it, as in `extends="catalog.Item"`.
+
 ## Create a child with its own table
 
 Append this declaration in `catalog/models.py`:
@@ -242,8 +274,8 @@ found is returned.
 
 ## Native behavior and composition errors
 
-The generated class lists extension bases in selected-app/declaration order,
-followed by the original abstract model and then its concrete parent. Python
+The generated class lists extensions of a shared base, then those naming the model,
+each in selected-app/declaration order, followed by the original abstract model and then its concrete parent. Python
 resolves methods and properties through the resulting MRO. Use cooperative
 `super()` where multiple bases participate in a method.
 

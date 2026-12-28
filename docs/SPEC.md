@@ -48,13 +48,15 @@ keywords are:
 | --- | --- | --- |
 | `concrete=True` | Generate a new concrete model identity | No |
 | `extends="label.Model"` | Contribute an extension class to that identity | No |
+| `extends=AbstractBase` | Contribute it to every source model inheriting from that class | No |
 | `inherits="label.Model"` | Generate a concrete child of a multi-table parent | No |
 | `demands="label.Model"` | Require this concrete ancestor | Yes |
 
 `concrete`, `extends` and `inherits` are mutually exclusive, including an explicit
 `concrete=False`. `inherits` implies concrete; it cannot repeat `concrete`.
 `demands` can accompany any declaration or none. References use Django's lazy
-`app_label.Model` form. Invalid combinations or references fail at native class
+`app_label.Model` form. `extends` alone also takes a class, which must be an abstract
+model that declares no concrete identity. Invalid combinations or references fail at native class
 creation, including factories passing keywords to `type()`.
 
 Every declaration must explicitly set `Meta.abstract = True`. The keywords store
@@ -68,8 +70,12 @@ ordinary native models and abstract helpers carrying only inherited concrete or
 extension markers do not become declarations. A concrete class with its own
 composition markers is rejected.
 
-Generated bases are extension classes in selected app/declaration order, the
-source model, then its concrete parent. Django clones fields and resolves the
+An extension of a class applies to each source model whose declaration is a subclass of
+it, except where a concrete ancestor already has that extension. A class no source model
+inherits from is valid and contributes nothing.
+
+Generated bases are the extensions of a class, then those naming the model, each in
+selected app/declaration order, the source model, then its concrete parent. Django clones fields and resolves the
 native method-resolution order. Shared abstract ancestry contributes once. The
 first extension manager overrides a source manager; distinct extensions
 claiming one manager name fail. Field-name, attname, same-table database-column,

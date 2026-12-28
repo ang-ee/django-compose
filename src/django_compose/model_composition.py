@@ -47,12 +47,12 @@ class ModelComposition:
         sources_by_label: dict[str, tuple[type[models.Model], ...]],
         extensions: dict[str, tuple[type[models.Model], ...]],
         model_owners: dict[type[models.Model], str] | None = None,
+        base_extensions: tuple[type[models.Model], ...] = (),
     ) -> None:
         self.sources_by_label = {
             label: tuple(sorted(sources, key=lambda item: item.__name__))
             for label, sources in sorted(sources_by_label.items())
         }
-        self.extensions = extensions
         self._owners = model_owners or {}
         self.models_by_label: dict[str, type[models.Model]] = {}
         for label, sources in self.sources_by_label.items():
@@ -70,8 +70,6 @@ class ModelComposition:
                 raise ImproperlyConfigured(
                     f"{', '.join(donor._meta.label for donor in donors)} extends unknown model {target!r}"
                 )
-            if any(donor not in self._owners for donor in donors):
-                raise ImproperlyConfigured("Django app ownership is required for extension donors")
         graph = {}
         for key, source in sorted(self.models_by_label.items()):
             parent_ref = vars(source).get("compose_inherits")
@@ -93,6 +91,9 @@ class ModelComposition:
         }
         self.ordered_models = tuple(self.models_by_label[key] for key in order)
         self.labels = tuple(self.sources_by_label)
+        self.extensions = extensions = self._extend_bases(extensions, base_extensions)
+        if any(donor not in self._owners for donors in extensions.values() for donor in donors):
+            raise ImproperlyConfigured("Django app ownership is required for extension donors")
         for model in (*self.ordered_models, *(donor for donors in extensions.values() for donor in donors)):
             module = sys.modules.get(model.__module__)
             exported = getattr(module, model.__name__, None)
@@ -113,6 +114,7 @@ class ModelComposition:
         configs = tuple(configs)
         sources: dict[str, list[type[models.Model]]] = {}
         donors: dict[str, list[type[models.Model]]] = {}
+        base_donors: list[type[models.Model]] = []
         owners: dict[type[models.Model], str] = {}
         for config in configs:
             if config.models_module is None:
@@ -150,6 +152,8 @@ class ModelComposition:
                     raise ImproperlyConfigured(f"{model._meta.label}: expected app_label {config.label!r}")
                 if concrete:
                     sources.setdefault(config.label, []).append(model)
+                elif isinstance(target, type):
+                    base_donors.append(model)
                 else:
                     assert target is not None
                     donors.setdefault(target, []).append(model)
@@ -158,14 +162,41 @@ class ModelComposition:
             {key: tuple(value) for key, value in sources.items()},
             {key: tuple(value) for key, value in donors.items()},
             owners,
+            tuple(base_donors),
         )
+
+    def _extend_bases(
+        self,
+        extensions: dict[str, tuple[type[models.Model], ...]],
+        base_extensions: tuple[type[models.Model], ...],
+    ) -> dict[str, tuple[type[models.Model], ...]]:
+        """Add each extension of a base class to the models inheriting from it, ahead of the named ones.
+
+        A child of a model that has the extension inherits it. Listing it again would
+        put it before the parent that supplies it, an order Python cannot linearize.
+        """
+        combined = dict(extensions)
+        supplied: dict[type[models.Model], frozenset[type[models.Model]]] = {}
+        for source in self.ordered_models:
+            parent = self._parents[source]
+            inherited = supplied[parent] if parent else frozenset()
+            added = tuple(
+                donor
+                for donor in base_extensions
+                if donor not in inherited and issubclass(source, vars(donor)["compose_extends"])
+            )
+            supplied[source] = inherited.union(added)
+            if added:
+                key = source._meta.label_lower
+                combined[key] = (*added, *extensions.get(key, ()))
+        return combined
 
     def parent(self, source: type[models.Model]) -> type[models.Model] | None:
         """Return the immediate concrete parent, or None for a root identity."""
         return self._parents[_declaration(source)]
 
     def donors(self, source: type[models.Model]) -> tuple[type[models.Model], ...]:
-        """Return additive donors in native enabled-app and declaration order."""
+        """Return donors of a shared base, then of this model, each in enabled-app and declaration order."""
         return self.extensions.get(source._meta.label_lower, ())
 
     def contributed_fields(self, source: type[models.Model]) -> tuple[models.Field[Any, Any], ...]:
