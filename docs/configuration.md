@@ -237,6 +237,22 @@ mechanism. Structural build inputs cannot use these overlays; the
 [settings contract](SPEC.md#settings-and-snapshots) defines precedence, reference
 expansion and environment-provenance checks.
 
+## Resolve settings paths
+
+`conf.resolve_path` turns a path from a settings file or the environment into an absolute
+`Path`. The target need not exist:
+
+```python
+from django_compose.conf import resolve_path
+
+MEDIA_ROOT = resolve_path("data/media", base=BASE_DIR)
+```
+
+It accepts a string or path-like object and expands a leading `~`. A relative path starts
+at `base`, or at the process's working directory when you give none, so pass `base` for a
+setting that must not depend on where a command runs. Symlinks are followed. An empty
+value, or one that is not a path, raises `ImproperlyConfigured`.
+
 ## Choose fingerprint inputs
 
 `configure` fingerprints the selected apps, source code and structural settings

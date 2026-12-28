@@ -5,6 +5,7 @@ import logging
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from django.core.exceptions import ImproperlyConfigured
@@ -302,6 +303,7 @@ configure(globals())
             """
 import importlib.abc
 import sys
+from pathlib import Path
 class BlockCompiler(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname in {'django_compose.build', 'django_compose.model_composition'}:
@@ -879,3 +881,25 @@ def test_removed_command_context_setting_fails_before_output_verification(projec
     namespace["COMPOSE_COMMAND_CONTEXT"] = value
     with pytest.raises(ImproperlyConfigured, match="utility_class"):
         conf.configure(namespace)
+
+
+def test_resolve_path_anchors_expands_and_follows(tmp_path, monkeypatch):
+    home, work = tmp_path / "home", tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    (tmp_path / "link").symlink_to(home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(work)
+    root = tmp_path.resolve()
+    assert conf.resolve_path("~/data") == conf.resolve_path(Path("~/data"), base=work) == root / "home/data"
+    assert conf.resolve_path("missing/../data") == root / "work/data"
+    assert conf.resolve_path("data", base="~") == root / "home/data"
+    assert conf.resolve_path("data", base="nested") == root / "work/nested/data"
+    assert conf.resolve_path(home / "data", base=work) == root / "home/data"
+    assert conf.resolve_path(tmp_path / "link/missing") == root / "home/missing"
+
+
+@pytest.mark.parametrize("value", [None, 1, True, b"data", "", ["data"], "nul\0byte", "~no-such-user-here/x"])
+def test_resolve_path_refuses_what_is_not_a_path(value):
+    with pytest.raises(ImproperlyConfigured, match="path"):
+        conf.resolve_path(value)
