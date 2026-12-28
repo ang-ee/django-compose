@@ -109,6 +109,8 @@ for model in (Base, Checklist, Note):
     assert model is apps.get_model("notes", model.__name__)
     assert getattr(notes.models.note, model.__name__) is model
 assert issubclass(Checklist, Note)
+from django_compose.inheritance import concrete_children
+assert concrete_children(Note) == (Checklist,)
 # Mixins, extensions, other names and other apps' early imports keep the authored class.
 assert Helper._meta.abstract and reviews.models.Rating._meta.abstract
 assert notes.models.note.Authored is declaration_of(Note) is reviews.models.Note

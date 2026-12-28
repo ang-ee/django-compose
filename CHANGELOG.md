@@ -12,6 +12,16 @@
   declaration, write `super().save()`, because `super(Item, self)` would now recurse.
 - A generated model has the docstring of its declaration, or an empty one when the
   declaration has none, instead of a sentence about composition.
+- Add `django_compose.inheritance`, which finds a model's multi-table children, family,
+  nearest ancestor and reverse accessor, and reads a row's child or most derived row. See
+  [find children and parents](docs/models.md#find-a-models-children-and-parents).
+- Add `conf.resolve_path(value, *, base=None)` for path settings, and
+  `sources.distribution_file(distribution, name, *, project=None)` for a file an installed
+  or editable distribution ships.
+- The mypy plugin keeps a model assigned at module level, such as `Role = anchor("role")`,
+  wherever it stands. After another model class it reported "Cannot assign to a type".
+- **Upgrade impact:** with `COMPOSE_COMPONENT_GROUP`, an enabled app whose directory is a
+  source package that is not installed is now refused, naming the package to install.
 - **Upgrade impact:** the compiler revision is now 3, so run `compose` before serving
   output an earlier version wrote.
 - Remove `AppConfig.requires_apps`. A component declares what it needs in its

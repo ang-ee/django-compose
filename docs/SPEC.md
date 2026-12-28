@@ -94,6 +94,10 @@ effective names using Django's interpolation rules.
 `compose_contributed_field_origins` as sorted `(field_name, declaring_app_name)`
 pairs. See [model examples](models.md) for usage.
 
+`django_compose.inheritance` reads Django's multi-table inheritance metadata and rows for
+any loaded model. Its [guide](models.md#find-a-models-children-and-parents) states the
+rules for proxies, unmanaged models, several parents, caches and database routing.
+
 ## Application selection
 
 `django_compose.snapshot.app_entries(entries) -> tuple[Entry, ...]` normalizes an
@@ -123,6 +127,11 @@ group has no metadata-based activation expansion. Installation alone never
 activates a component or an optional extra. A component can contain only resources:
 an importable app package is sufficient, with no custom AppConfig, models or hooks.
 App-less and multi-app components are outside the current selection contract.
+
+With a group, a root without a provider whose app directory holds a `pyproject.toml`
+naming a `[project]` that is not installed fails, naming the package; an unreadable
+document fails too. An installed project outside the group, and a document without a
+project name, leave it an ordinary Django app. Parent directories are not searched.
 
 Competing providers, invalid entry-point identities, duplicate labels,
 missing active installed requirements and cycles fail. The selector reads
@@ -245,6 +254,12 @@ Ordinary upstream expansion
 mutates list/dict templates: once erased from both value and history, their
 reference origins cannot be recovered from already-expanded metadata. See the
 [native loader handoff](configuration.md#native-yamlconf-loader-handoff).
+
+`conf.resolve_path(value, *, base=None) -> Path` expands `~`, anchors a relative path at
+`base` or the working directory, and follows symlinks, without requiring the target.
+A non-path or empty value raises `ImproperlyConfigured`. The compiler does not apply it
+to its own settings: `COMPOSE_OUTPUT_DIR` enters the digest as authored and its symlinks
+are refused, and watch paths keep theirs so that a changed link is noticed.
 
 Low-level `snapshot(entries, *, namespace=..., ...) -> Snapshot` remains available
 for integrations needing immutable input inspection. Serving helpers project
@@ -826,4 +841,5 @@ packaging and django-yamlconf are base dependencies; typing is optional.
 `typing.CompositionPlugin.project_model` projects native generated model classes
 into django-stubs TypeInfo in memory, including missing runtime-module symbols.
 It writes no source or stub files; custom constructor/generic specialization stays
-with the dependency's native field owner.
+with the dependency's native field owner. A class statement or a module-level assignment
+of the model's name, such as one from a model factory, is authoritative and is not projected.

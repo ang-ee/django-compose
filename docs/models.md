@@ -191,6 +191,53 @@ class Bookmark(Composable, concrete=True):
 
 Django resolves `catalog.Item` to the generated model.
 
+## Find a model's children and parents
+
+`inherits` creates ordinary Django multi-table inheritance.
+`django_compose.inheritance` reads it, for generated and hand-written models alike.
+Use it once Django has loaded all models, such as in `ready()` or a request.
+
+These functions read model metadata and query nothing:
+
+| Function | Returns |
+| --- | --- |
+| `concrete_children(model)` | The models whose own parent link points at `model`, in label order |
+| `concrete_family(model)` | `model` with every ancestor, descendant and sibling, in label order |
+| `nearest_ancestor(model, candidates)` | `model` or its nearest ancestor among `candidates`, or `None` |
+| `child_accessor(parent, child)` | The attribute name Django uses on a parent row for its direct child row |
+
+- A **proxy** stands for its concrete model and is never listed.
+- An **unmanaged** child is not listed, because Django does not create its table. You
+  can still pass one to the functions below.
+- A model with **several concrete parents** is a child of each, which also makes them
+  one family.
+
+These two read rows:
+
+```python
+from django_compose.inheritance import child_row, most_derived_row
+
+book = child_row(item, Book)      # the Book for this item, or None
+actual = most_derived_row(item)   # the item's most specific row, or item itself
+```
+
+`child_row` follows the declared parent links, so it also finds a child with its own
+primary key, a grandchild, or a sibling through their shared parent. A row that is
+already a `Book` is returned as it is.
+
+- **Prefetched rows:** a direct child loaded by `select_related` or `prefetch_related`
+  is used without a query, including when it was found absent and when a `Prefetch`
+  queryset filtered it.
+- **Database:** otherwise the child's base manager reads the database Django routes to
+  for that row, by default the one the row came from.
+- **Your own queryset:** `child_row(item, Book, queryset=Book.objects.visible_to(user))`
+  always queries, so its filters and database decide the result and prefetched rows are
+  ignored. Access policy stays with the caller: without a queryset, none is applied.
+
+`most_derived_row` tries the descendants with the most ancestors first, then by label,
+with at most one query each. If an item has rows in several branches, the first one
+found is returned.
+
 ## Native behavior and composition errors
 
 The generated class lists extension bases in selected-app/declaration order,
