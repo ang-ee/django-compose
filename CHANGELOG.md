@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Importing a declared model now gives the generated one: after Django setup,
+  `from catalog.models import Item` is the class `apps.get_model("catalog", "Item")`
+  returns. The name is replaced once all models are loaded, before any `ready()`.
+  A `models.py` loads earlier and still sees the abstract declaration. See
+  [using the generated model](docs/models.md#use-the-generated-model).
+- **Upgrade impact:** a Django model signal connected with a declaration as its sender
+  now stops startup, because it never fired; use `sender="catalog.Item"`. In a
+  declaration, write `super().save()`, because `super(Item, self)` would now recurse.
 - Remove `AppConfig.requires_apps`. A component declares what it needs in its
   `pyproject.toml` requirements alone, which `COMPOSE_COMPONENT_GROUP` follows.
 - **Upgrade impact:** breaking. The attribute is no longer read. List the Django apps it

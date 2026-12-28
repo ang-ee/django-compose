@@ -29,8 +29,8 @@ class Item(Composable, concrete=True):
 ```
 
 `concrete=True` generates the registered `catalog.Item`, normally stored in
-`catalog_item`. The source class remains abstract. Its native `Meta` options,
-fields and methods carry into the generated model.
+`catalog_item`. Its native `Meta` options, fields and methods carry into the
+generated model, which is what [other code imports](#use-the-generated-model).
 
 ## Extend that model in another app
 
@@ -93,9 +93,8 @@ model; `inherits` creates a concrete child of that model.
 After compose, native migration authoring/application, and Django setup:
 
 ```python
-from django.apps import apps
+from catalog.models import DigitalItem
 
-DigitalItem = apps.get_model("catalog", "DigitalItem")
 item = DigitalItem.objects.create(
     title="An ebook", rating=5, download_url="https://example.com/book.pdf"
 )
@@ -135,18 +134,52 @@ extension classes. `concrete`, `extends` and `inherits` apply only to the class
 that declares them. A helper subclass with no own declaration stays a helper.
 `demands` may accompany another keyword or stand alone on an abstract base.
 
-## Use the generated model and lazy relations
+## Use the generated model
 
-The app registry returns the concrete model after project setup:
+Outside `models.py`, import a model from the app that declares it, as in any
+Django project:
 
 ```python
-from django.apps import apps
+from catalog.models import Item
 
-Item = apps.get_model("catalog", "Item")
+Item.objects.filter(rating__gte=4)
 ```
 
-The authored `catalog.models.Item` is still abstract. Use lazy string references
-for model relationships. For example, in the same selected catalog app:
+This `Item` is the generated model, with the fields and methods of every selected
+extension, such as `rating`. It is the same class as
+`apps.get_model("catalog", "Item")`, which still works.
+
+**The class you import is not the one written in the file.** Once every app has
+loaded its models, and before any `AppConfig.ready()` runs, django-compose
+replaces the name `Item` in `catalog.models` with the generated model. The same
+happens in any other loaded module of the `catalog` app that exports it under that
+name, such as a `models/` package's `__init__.py` and its `models/item.py`. This
+applies to declarations with `concrete=True` or `inherits`. Extensions, mixins and
+other abstract classes stay as written.
+
+Never import from the generated output folder, `runtime` in these examples. Its
+name is a project setting, so a reusable app cannot rely on it.
+
+### Inside `models.py`
+
+A `models.py` loads before the replacement. A model imported there at the top, or
+declared in the same file, is still the abstract declaration while the file runs:
+
+| Task | Write | Otherwise |
+| --- | --- | --- |
+| Link to a model | `models.ForeignKey("catalog.Item", ...)` | Django refuses a relation to an abstract class |
+| Use another app's model in a method | Import it inside the method | The name stays abstract, and `Item.objects` raises `AttributeError` |
+| Connect a model signal | `@receiver(post_save, sender="catalog.Item")`, or connect in `AppConfig.ready()` | The receiver would never run, so django-compose refuses to start |
+| Call the parent method | `super().save()` | `super(Item, self).save()` calls itself until Python raises `RecursionError` |
+
+The signal check covers Django's own model signals, such as `post_save`. A custom
+`Signal` connected with `sender=Item` at the top of a `models.py` is not detected
+and silently never runs. Connect those in `ready()`.
+
+A method may use a model declared in its own file by name, because the name is
+looked up when the method runs.
+
+For example, in the same catalog app:
 
 ```python
 class Bookmark(Composable, concrete=True):
@@ -156,8 +189,7 @@ class Bookmark(Composable, concrete=True):
         abstract = True
 ```
 
-Django resolves `catalog.Item` to the registered concrete model. Do not construct
-relations to the imported abstract declaration.
+Django resolves `catalog.Item` to the generated model.
 
 ## Native behavior and composition errors
 

@@ -334,6 +334,15 @@ hooks, and finalizes in the final `ready()` callback:
    artifacts with the native app registry and finalizes the record. A check performs
    no mutation.
 
+After every app has loaded its models and before any `ready()` callback, in both
+serving and build modes, each `concrete` or `inherits` declaration's name is
+replaced by its generated model in every loaded module of the declaring app that
+exports it under that name. Builds do this after emission, so the compiler reads
+the authored declarations. Extensions, helpers and names in other apps' modules are
+unchanged. A Django model signal already connected with a declaration as its sender
+raises `ImproperlyConfigured`. See
+[using the generated model](models.md#use-the-generated-model).
+
 All native `ready()` callbacks see concrete models and models-phase files.
 `BuildComposeConfig.ready()` additionally compares native migration history in
 check mode. Ordinary write composition does not load

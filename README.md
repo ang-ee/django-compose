@@ -42,9 +42,10 @@ class Rating(Composable, extends="catalog.Item"):
 ```
 
 With both apps enabled, the generated `catalog.Item` has `title` and `rating` in
-one table. `Rating` adds no table of its own. After Django setup, retrieve the
-concrete class with `apps.get_model("catalog", "Item")` and use its normal manager
-and queryset. The source declarations remain abstract.
+one table. `Rating` adds no table of its own. In views and other code,
+`from catalog.models import Item` gives that generated model, with its normal
+manager and queryset. A `models.py` refers to it as `"catalog.Item"` instead; see
+[using the generated model](https://github.com/ang-ee/django-compose/blob/main/docs/models.md#use-the-generated-model).
 
 The [model guide](https://github.com/ang-ee/django-compose/blob/main/docs/models.md)
 also covers `inherits` for Django multi-table inheritance and `demands` for

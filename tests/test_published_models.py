@@ -1,0 +1,159 @@
+"""After setup, a declaration's name imports the generated model everywhere."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from test_bootstrap import files, invoke, successful
+
+MODEL_HEADER = "from django.db import models\nfrom django_compose.models import Composable\n"
+META = "    class Meta:\n        abstract = True\n"
+
+NOTES = {
+    "__init__.py": "",
+    "apps.py": """from django.apps import AppConfig
+class NotesConfig(AppConfig):
+    name = "notes"
+    default_auto_field = "django.db.models.BigAutoField"
+    saved = []
+    def ready(self):
+        from django.apps import apps
+        from django.db.models.signals import post_save
+        from notes.models import Note
+        assert Note is apps.get_model("notes.Note")
+        assert Note._meta.get_field("rating")
+        post_save.connect(self.on_save, sender=Note)
+    def on_save(self, instance, **kwargs):
+        self.saved.append(instance)
+""",
+    "models/__init__.py": "from .note import Base, Checklist, Helper, Note\n",
+    "models/note.py": MODEL_HEADER
+    + f"""from django.db.models.signals import post_save
+from django.dispatch import receiver
+class Helper(models.Model):
+{META}
+class Base(Composable, concrete=True):
+    created = models.BooleanField(default=False)
+{META}
+class Note(Helper, Composable, concrete=True):
+    title = models.CharField(max_length=30)
+{META}
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+    def twin(self):
+        return Note(title=self.title)
+class Checklist(Composable, inherits="notes.Note"):
+    done = models.BooleanField(default=False)
+{META}
+Authored = Note
+lazy = []
+@receiver(post_save, sender="notes.Note")
+def on_save(instance, **kwargs):
+    lazy.append(instance)
+""",
+}
+REVIEWS = {
+    "__init__.py": "",
+    "models.py": MODEL_HEADER
+    + f"""from notes.models import Note
+class Rating(Composable, extends="notes.Note"):
+    rating = models.IntegerField(default=3)
+{META}
+class Special(Note):
+    class Meta:
+        app_label = "reviews"
+""",
+}
+SETTINGS = """from pathlib import Path
+from django_compose.conf import configure
+SECRET_KEY = "test"
+INSTALLED_APPS = ["notes.apps.NotesConfig", "reviews"]
+COMPOSE_OUTPUT_DIR = Path(__file__).parent / "runtime"
+COMPOSE_OUTPUT_MODULE = "runtime"
+DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+configure(globals())
+"""
+SETUP = "import django; django.setup()\n"
+
+
+@pytest.fixture
+def host(tmp_path: Path) -> Path:
+    for app, sources in (("notes", NOTES), ("reviews", REVIEWS)):
+        for relative, source in sources.items():
+            path = tmp_path / app / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source)
+    (tmp_path / "settings.py").write_text(SETTINGS)
+    return tmp_path
+
+
+def test_imports_give_the_generated_model(host: Path) -> None:
+    successful(invoke(host, "compose"))
+    first = {path: content for path, (content, _) in files(host / "runtime").items()}
+    successful(invoke(host, "compose"))
+    assert {path: content for path, (content, _) in files(host / "runtime").items()} == first
+    successful(
+        invoke(
+            host,
+            script=SETUP
+            + """
+import pickle
+from django.apps import apps
+from django.core.management import call_command
+import notes.models, notes.models.note, reviews.models
+from notes.models import Base, Checklist, Helper, Note
+from django_compose.models import declaration_of
+for model in (Base, Checklist, Note):
+    assert model is apps.get_model("notes", model.__name__)
+    assert getattr(notes.models.note, model.__name__) is model
+assert issubclass(Checklist, Note)
+# Mixins, extensions, other names and other apps' early imports keep the authored class.
+assert Helper._meta.abstract and reviews.models.Rating._meta.abstract
+assert notes.models.note.Authored is declaration_of(Note) is reviews.models.Note
+# An ordinary subclass of the declaration is not its generated model.
+assert reviews.models.Special is apps.get_model("reviews.Special") is not Note
+call_command("makemigrations", "notes", "reviews", verbosity=0)
+call_command("makemigrations", check=True, verbosity=0)
+call_command("migrate", verbosity=0)
+call_command("check")
+note = Note.objects.create(title="one")
+assert apps.get_app_config("notes").saved == notes.models.note.lazy == [note]
+assert type(note.twin()) is Note
+assert pickle.loads(pickle.dumps(note)) == note
+assert pickle.loads(pickle.dumps(Note)) is Note
+""",
+        )
+    )
+    successful(invoke(host, "compose", "--check"))
+
+
+def test_receiver_on_a_declaration_is_refused(host: Path) -> None:
+    successful(invoke(host, "compose"))
+    source = host / "notes/models/note.py"
+    source.write_text(source.read_text().replace('sender="notes.Note"', "sender=Note"))
+    result = invoke(host, "compose")
+    assert result.returncode != 0
+    assert "A post_save receiver uses notes.models.note.Note as its sender" in result.stderr
+    assert "sender='notes.Note'" in result.stderr
+
+
+@pytest.mark.parametrize("environment", [{}, {"DJANGO_COMPOSE_MODE": "write"}], ids=["serve", "build"])
+def test_composition_can_be_discovered_after_publication(host: Path, environment: dict[str, str]) -> None:
+    successful(invoke(host, "compose"))
+    successful(
+        invoke(
+            host,
+            script=SETUP
+            + """
+from django.apps import apps
+from django_compose.model_composition import ModelComposition
+from django_compose.models import declaration_of
+from notes.models import Note
+composition = ModelComposition.discover(apps.get_app_configs())
+assert composition.models_by_label["notes.note"] is declaration_of(Note)
+""",
+            **environment,
+        )
+    )

@@ -239,7 +239,9 @@ context = CompositionContext("typing_settings")
 assert "DJANGO_COMPOSE_MODE" not in os.environ
 concrete = apps.get_model("modelapp", "Entity")
 assert concrete().winner() == "audit"
-from django_compose.models import Composable
+from django_compose.models import Composable, declaration_of
+assert Entity is concrete
+Entity, Child = declaration_of(Entity), declaration_of(Child)
 assert Entity.__bases__ == (Composable,)
 assert Audit.__bases__ == (Shared, GenericMethods)
 assert Extra.__bases__ == (Shared,)

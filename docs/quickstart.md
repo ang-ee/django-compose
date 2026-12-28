@@ -36,9 +36,8 @@ Review migrations before applying them to an existing database.
 In the shell:
 
 ```python
-from django.apps import apps
+from catalog.models import Item
 
-Item = apps.get_model("catalog", "Item")
 item = Item.objects.create(title="A book", rating=5)
 assert item.describe() == "A book"
 assert item.is_recommended()
@@ -83,10 +82,11 @@ examples/shop/
 └── shop.sqlite3               # local database
 ```
 
-Importing `catalog.models.Item` gives the abstract source. After Django setup,
-`apps.get_model("catalog", "Item")` gives the concrete model. Use lazy strings
-such as `models.ForeignKey("catalog.Item", on_delete=models.CASCADE)` in model
-relations. Source apps remain installed when the generated project runs.
+After Django setup, `from catalog.models import Item` gives the generated model
+rather than the abstract class written in the file. A `models.py` loads earlier, so
+use lazy strings there, such as
+`models.ForeignKey("catalog.Item", on_delete=models.CASCADE)`. See
+[using the generated model](models.md#use-the-generated-model). Source apps remain installed when the generated project runs.
 
 ## Make it your own
 

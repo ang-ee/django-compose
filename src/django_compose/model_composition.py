@@ -14,7 +14,7 @@ from django.apps.registry import Apps
 from django.core.exceptions import ImproperlyConfigured
 from django.db import models
 
-from django_compose.models import Composable
+from django_compose.models import Composable, declaration_of
 
 if TYPE_CHECKING:
     from django_compose.declarations import ModelDeclaration
@@ -87,7 +87,8 @@ class ModelComposition:
         self.labels = tuple(self.sources_by_label)
         for model in (*self.ordered_models, *(donor for donors in extensions.values() for donor in donors)):
             module = sys.modules.get(model.__module__)
-            if module is None or getattr(module, model.__name__, None) is not model:
+            exported = getattr(module, model.__name__, None)
+            if exported is not model and declaration_of(exported) is not model:
                 raise ImproperlyConfigured(
                     f"Source model {model.__module__}.{model.__name__} is not importable"
                 )
@@ -109,7 +110,9 @@ class ModelComposition:
             if config.models_module is None:
                 continue
             seen = set()
-            for model in vars(config.models_module).values():
+            for value in vars(config.models_module).values():
+                # A published name holds the generated model; read its declaration.
+                model = declaration_of(value) or value
                 if (
                     not inspect.isclass(model)
                     or not issubclass(model, models.Model)
