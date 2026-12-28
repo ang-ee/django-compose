@@ -22,12 +22,14 @@ from mypy.maptype import map_instance_to_supertype
 from mypy.mro import calculate_mro
 from mypy.nodes import (
     MDEF,
+    AssignmentStmt,
     CallExpr,
     ClassDef,
     Decorator,
     FuncDef,
     MemberExpr,
     MypyFile,
+    NameExpr,
     OverloadedFuncDef,
     PlaceholderNode,
     SymbolTable,
@@ -443,7 +445,14 @@ class CompositionPlugin(NewSemanalDjangoPlugin):
             if module is None:
                 raise helpers.IncompleteDefnException(model.__module__)
             if info is None and any(
-                isinstance(declaration, ClassDef) and declaration.name == model.__name__
+                (isinstance(declaration, ClassDef) and declaration.name == model.__name__)
+                or (
+                    isinstance(declaration, AssignmentStmt)
+                    and any(
+                        isinstance(target, NameExpr) and target.name == model.__name__
+                        for target in declaration.lvalues
+                    )
+                )
                 for declaration in module.defs
             ):
                 return None

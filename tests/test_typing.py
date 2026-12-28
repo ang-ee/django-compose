@@ -728,3 +728,33 @@ def test_runtime_model_preserves_inherited_native_field_types(tmp_path):
     invalid = check(config, env, source)
     assert invalid.returncode == 1, invalid.stdout + invalid.stderr
     assert invalid.stdout.count("[assignment]") == 2, invalid.stdout + invalid.stderr
+
+
+def test_model_assigned_from_a_factory_keeps_its_authored_declaration(tmp_path):
+    config, env = host(tmp_path)
+    (tmp_path / "modelapp/anchors.py").write_text(
+        "from django.db import models\n"
+        "def anchor(name: str, module: str) -> type[models.Model]:\n"
+        "    meta = type('Meta', (), {'app_label': 'modelapp'})\n"
+        "    return type(name, (models.Model,), {'__module__': module, 'Meta': meta})\n"
+    )
+    declarations = tmp_path / "modelapp/models.py"
+    declarations.write_text(
+        "from django.db import models\n"
+        "from modelapp.anchors import anchor\n"
+        "Early = anchor('Early', __name__)\n"
+        "class Row(models.Model):\n    title = models.CharField(max_length=20)\n"
+        "Late = anchor('Late', __name__)\n"
+        "Annotated: type[models.Model] = anchor('Annotated', __name__)\n"
+        "class Last(models.Model):\n    pass\n"
+    )
+    consumer = tmp_path / "consumer.py"
+    consumer.write_text(
+        "from typing import assert_type\nfrom django.db import models\n"
+        "from modelapp.models import Annotated, Early, Late, Row\n"
+        "assert_type(Early, type[models.Model])\nassert_type(Late, type[models.Model])\n"
+        "assert_type(Annotated, type[models.Model])\nassert_type(Row().title, str)\n"
+    )
+    for _cache in ("cold", "warm"):
+        result = check(config, env, declarations, consumer)
+        assert result.returncode == 0, result.stdout + result.stderr
