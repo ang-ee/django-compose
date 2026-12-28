@@ -8,10 +8,12 @@ import math
 import os
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from graphlib import CycleError, TopologicalSorter
 from importlib import metadata
+from pathlib import Path
 from types import MappingProxyType
 from typing import TypedDict, cast
 
@@ -261,6 +263,22 @@ if not any(
     sys.meta_path.append(_InstalledComponentsFinder)
 
 
+def _require_installed(config: AppConfig, installed: InstalledComponents) -> None:
+    """Refuse an app whose directory is a source package no installed distribution provides."""
+    source = Path(config.path) / "pyproject.toml"
+    if not source.is_file():
+        return
+    try:
+        package = tomllib.loads(source.read_text(encoding="utf-8")).get("project", {}).get("name")
+    except (OSError, ValueError, AttributeError) as error:
+        raise ImproperlyConfigured(f"{config.name}: cannot read {source}: {error}") from error
+    if isinstance(package, str) and canonicalize_name(package) not in installed.distributions:
+        raise ImproperlyConfigured(
+            f"{config.name} is enabled from source, but its package {package!r} is not installed. "
+            "Add it to the project's dependencies"
+        )
+
+
 def enabled_apps(roots: Iterable[str], *, group: str | None = None) -> Closure:
     """Expand explicit roots through the installed requirements of a component group.
 
@@ -270,7 +288,9 @@ def enabled_apps(roots: Iterable[str], *, group: str | None = None) -> Closure:
     entry-point objects. A component's active Requires-Dist edges (extra='') activate
     only distributions in this group. Ordinary roots have no metadata expansion:
     a project lists the Django apps its components use among its own roots.
-    Installation alone never activates a component or an optional extra.
+    Installation alone never activates a component or an optional extra. A root whose
+    own directory is a source package that is not installed fails: its requirements and
+    group entry point are unknown.
 
     Root configs are preselected and override the entry points' config choices.
     Duplicate native labels and cycles fail.
@@ -313,6 +333,8 @@ def enabled_apps(roots: Iterable[str], *, group: str | None = None) -> Closure:
         graph[name] = ()  # Record before recursion so graphlib can diagnose cycles.
         provider = by_app.get(name)
         if provider is None:
+            if installed is not None:
+                _require_installed(selected[name][1], installed)
             return
         component(provider)
         assert installed is not None

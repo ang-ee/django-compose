@@ -901,3 +901,31 @@ def test_cli_passes_inspection_timeout_to_owner(monkeypatch, capsys):
     monkeypatch.setattr(components, "inspect_apps", inspect)
     assert main(["inspect-apps", "--timeout", "2.5", "--group", "test.components", "native.app"]) == 0
     assert json.loads(capsys.readouterr().out) == {"components": {"provider": "native.app"}}
+
+
+def test_enabled_source_package_that_is_not_installed_is_refused(installed, tmp_path):
+    app = installed.app("source_only")
+    document = tmp_path / app / "pyproject.toml"
+    document.write_text('[project]\nname = "Source_Only.addon"\n')
+    with pytest.raises(
+        ImproperlyConfigured,
+        match="source_only is enabled from source, but its package 'Source_Only.addon' is not installed",
+    ):
+        enabled_apps((app,), group=GROUP)
+    # Without a group no package metadata is read.
+    assert enabled_apps((app,)).entries == (app,)
+
+    # Installed outside the group, it is an ordinary Django app.
+    installed.distribution("source-only-addon")
+    importlib.invalidate_caches()
+    assert enabled_apps((app,), group=GROUP).components == {}
+
+
+def test_source_package_document_of_a_plain_app(installed, tmp_path):
+    app = installed.app("plain_app")
+    document = tmp_path / app / "pyproject.toml"
+    document.write_text("[tool.ruff]\nline-length = 100\n")
+    assert enabled_apps((app,), group=GROUP).entries == (app,)
+    document.write_text("[project\n")
+    with pytest.raises(ImproperlyConfigured, match="plain_app: cannot read .*pyproject.toml"):
+        enabled_apps((app,), group=GROUP)

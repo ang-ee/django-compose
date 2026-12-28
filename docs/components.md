@@ -225,6 +225,40 @@ use stderr. Selection errors raise `ImproperlyConfigured` through the Python API
 and exit with status 1 through the CLI. Omitting all roots returns an empty
 selection. This standalone command is not available through `manage.py`.
 
+## Read the enabled components and their files
+
+Django already lists the enabled apps, and the closure says which are components.
+A project needs no discovery registry of its own:
+
+```python
+from django.apps import apps
+from django.conf import settings
+
+components = settings.COMPOSE_CLOSURE.components
+names = set(components.values())
+for config in apps.get_app_configs():
+    if config.name in names:
+        ...  # an enabled component, dependencies first
+```
+
+To read a file a component's package ships, whether or not the component is enabled,
+use its distribution. Nothing is imported:
+
+```python
+from django_compose.components import installed_components
+from django_compose.sources import distribution_file
+
+index = installed_components("example.shop.apps")
+distribution = index.distributions[index.providers["shop_catalog"]]
+path = distribution_file(distribution, "shop_catalog/resources/items.toml")
+```
+
+The name is the path relative to the installation. An editable install does not list its
+package files, so there the file is read from the project directory. If it sits elsewhere
+there, pass that path too, such as `project="src/shop_catalog/resources/items.toml"`.
+A missing file raises `ImproperlyConfigured`. A normal install that lacks the file fails
+even when its source has it.
+
 ## Dependency and configuration rules
 
 For a selected component, active installed `Requires-Dist` requirements are evaluated
@@ -250,6 +284,12 @@ INSTALLED_APPS = [
 Such a **plain root**, with no entry point in the group, has no package-metadata
 activation expansion. An unrelated installed component is never selected solely
 because it shares the group.
+
+With a group, a root whose own directory holds a `pyproject.toml` naming a package that
+is not installed is refused. It can be imported from source, but its requirements and
+entry point are unknown, so its settings would apply in the wrong order. Add the named
+package to the project's dependencies. A `pyproject.toml` further up, such as the
+project's own, is not considered.
 
 Explicit root config classes take precedence over dependency defaults. You can
 select a project-specific subclass of `CatalogConfig` as another root while the
