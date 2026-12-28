@@ -10,6 +10,10 @@
 - **Upgrade impact:** a Django model signal connected with a declaration as its sender
   now stops startup, because it never fired; use `sender="catalog.Item"`. In a
   declaration, write `super().save()`, because `super(Item, self)` would now recurse.
+- A generated model has the docstring of its declaration, or an empty one when the
+  declaration has none, instead of a sentence about composition.
+- **Upgrade impact:** the compiler revision is now 3, so run `compose` before serving
+  output an earlier version wrote.
 - Remove `AppConfig.requires_apps`. A component declares what it needs in its
   `pyproject.toml` requirements alone, which `COMPOSE_COMPONENT_GROUP` follows.
 - **Upgrade impact:** breaking. The attribute is no longer read. List the Django apps it

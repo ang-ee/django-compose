@@ -157,3 +157,27 @@ assert composition.models_by_label["notes.note"] is declaration_of(Note)
             **environment,
         )
     )
+
+
+def test_generated_model_has_only_its_declaration_docstring(host: Path) -> None:
+    docstring = 'A "note" with \'\'\'quotes\'\'\', """more""" and C:\\new.\n\nSecond — paragraph\\'
+    note = host / "notes/models/note.py"
+    note.write_text(note.read_text().replace("    title = models", f"    {docstring!r}\n    title = models"))
+    reviews = host / "reviews/models.py"
+    reviews.write_text(
+        reviews.read_text().replace("    rating = models", '    "An extension."\n    rating = models')
+        + f'class Extra(Composable, extends="notes.Base"):\n    "Another extension."\n{META}'
+    )
+    successful(invoke(host, "compose"))
+    successful(
+        invoke(
+            host,
+            script=SETUP
+            + f"""
+from notes.models import Base, Checklist, Note
+assert Note.__doc__ == {docstring!r}
+# Neither an extension's nor a parent's docstring, nor the field list Django writes.
+assert Base.__doc__ == Checklist.__doc__ == ""
+""",
+        )
+    )

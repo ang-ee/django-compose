@@ -198,6 +198,10 @@ followed by the original abstract model and then its concrete parent. Python
 resolves methods and properties through the resulting MRO. Use cooperative
 `super()` where multiple bases participate in a method.
 
+The generated class has the docstring of the original declaration, never that of an
+extension. Without one its docstring is empty, so tools that show model docstrings,
+such as a GraphQL schema, have nothing to show.
+
 Managers remain native Django managers. An extension manager overrides a manager
 of the same name on the original declaration. Two extensions declaring distinct
 managers under the same name are refused. Shared abstract ancestry counts once.

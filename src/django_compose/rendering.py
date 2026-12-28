@@ -57,7 +57,8 @@ def render_models(
         declaration = (declarations or {}).get(source, ModelDeclaration())
         body = [
             f"class {name}({', '.join(bases)}):",
-            f'    """Concrete {name} composed from native abstract models."""',
+            # An empty docstring stays empty; without one, Django writes a field list there.
+            f"    __doc__ = {render_literal(source.__doc__ or '')}",
         ]
         body.extend(
             f"    {key} = {render_literal(value)}" for key, value in sorted(declaration.attributes.items())

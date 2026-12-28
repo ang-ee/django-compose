@@ -80,6 +80,9 @@ parent links and their attnames, before artifact hooks or ready callbacks.
 Unknown targets,
 parent or module dependency cycles, and unmet ancestor demands fail explicitly.
 
+The generated class has the source's docstring, or an empty one when the source has
+none. Extension and parent docstrings are not used.
+
 The source's `Meta` is preserved. Extension classes may author native
 `constraints`, `abstract` and `app_label` options; other authored native options
 are refused. Constraint selection preserves shared ancestry and rejects duplicate
@@ -534,7 +537,7 @@ SECONDS` waits for every configured database first.
 
 `migrations.check_native_history(apps, *, labels)` compares native graph state
 with effective composed state without database access. `migrations.history_labels()`
-reads retained labels from the build record. Compiler revision is 2; the receipt
+reads retained labels from the build record. Compiler revision is 3; the receipt
 schema is unchanged. For the prerelease cutoff and retained historical files,
 see [upgrade guidance](migrations.md#upgrade-from-the-removed-prerelease-protocol).
 
