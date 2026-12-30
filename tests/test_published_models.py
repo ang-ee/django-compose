@@ -131,6 +131,38 @@ assert pickle.loads(pickle.dumps(Note)) is Note
     successful(invoke(host, "compose", "--check"))
 
 
+def test_a_module_imported_at_the_top_gives_methods_the_generated_model(host: Path) -> None:
+    (host / "reviews/models.py").write_text(
+        MODEL_HEADER
+        + f"""from notes import models as notes
+from notes.models import Note
+class Rating(Composable, extends="notes.Note"):
+    rating = models.IntegerField(default=3)
+{META}
+class Shelf(Composable, concrete=True):
+    early = notes.Note
+{META}
+    def model(self, default=notes.Note):
+        return notes.Note, default, Note
+"""
+    )
+    successful(invoke(host, "compose"))
+    successful(
+        invoke(
+            host,
+            script=SETUP
+            + """
+from django.apps import apps
+from reviews.models import Shelf
+generated = apps.get_model("notes.Note")
+late, default, name = Shelf().model()
+assert late is generated and late._meta.get_field("rating")
+assert default is name is Shelf.early and name._meta.abstract
+""",
+        )
+    )
+
+
 def test_receiver_on_a_declaration_is_refused(host: Path) -> None:
     successful(invoke(host, "compose"))
     source = host / "notes/models/note.py"

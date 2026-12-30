@@ -202,16 +202,33 @@ same goes for every module a `models.py` imports, such as `managers.py` or
 | Task | Write | Otherwise |
 | --- | --- | --- |
 | Link to a model | `models.ForeignKey("catalog.Item", ...)` | Django refuses a relation to an abstract class |
-| Use another app's model in a method | Import it inside the method | The name stays abstract, and `Item.objects` raises `AttributeError` |
+| Use another app's model in a method | `from catalog import models as catalog` at the top, then `catalog.Item` in the method | With `from catalog.models import Item` at the top, `Item` stays abstract, and `Item.objects` raises `AttributeError` |
 | Connect a model signal | `@receiver(post_save, sender="catalog.Item")`, or connect in `AppConfig.ready()` | The receiver would never run, so django-compose refuses to start |
-| Call the parent method | `super().save()` | `super(Item, self).save()` calls itself until Python raises `RecursionError`. So does `Item.save(self)` in an extension of `Item` that imports it inside the method |
+| Call the parent method | `super().save()` | `super(Item, self).save()` calls itself until Python raises `RecursionError`. So does `catalog.Item.save(self)` in an extension of `Item` |
 
 The signal check covers Django's own model signals, such as `post_save`. A custom
 `Signal` connected with `sender=Item` at the top of a `models.py` is not detected
 and silently never runs. Connect those in `ready()`.
 
-A method may use a model declared in its own file by name, because the name is
-looked up when the method runs.
+Importing the module works because `catalog.Item` is looked up each time the method
+runs, after the replacement:
+
+```python
+from catalog import models as catalog
+
+
+class Shelf(Composable, concrete=True):
+    class Meta:
+        abstract = True
+
+    def item_count(self) -> int:
+        return catalog.Item.objects.count()
+```
+
+Code that runs while the file loads, such as a class attribute `model = catalog.Item`
+or a default argument, still gets the abstract declaration.
+
+A method may use a model declared in its own file by its plain name, for the same reason.
 
 For example, in the same catalog app:
 
