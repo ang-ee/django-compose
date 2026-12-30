@@ -56,7 +56,11 @@ COMPOSE_EXTERNAL_ARTIFACT_ROOTS = ("exports",)
 
 Run `python manage.py compose` again. The file appears at
 `runtime/exports/catalog.json`. `compose --check` compares the rendered bytes and
-fails if they differ. Integration modules may import source models, but app and
+fails if they differ. Integration modules may import source models. By the time
+`render` runs, a model imported from the module's own app is the
+[generated one](models.md#use-the-generated-model), and one from another app is still
+the declaration. The composition's methods accept either, but their results,
+`ordered_models` and `models_by_label` hold declarations. App and
 AppConfig modules must remain safe to import before Django setup. Snapshot
 locates integration module files without importing them.
 

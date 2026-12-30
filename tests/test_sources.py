@@ -9,9 +9,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from django.core.exceptions import ImproperlyConfigured
 
 from django_compose.snapshot import Entry
-from django_compose.sources import SourceResolver, distribution_names, resolve_module
+from django_compose.sources import SourceResolver, distribution_file, distribution_names, resolve_module
 
 
 def distribution(root: Path, name: str, files=(), project: Path | None = None):
@@ -301,3 +302,46 @@ def test_zip_imported_namespace_portion_is_owned_by_its_recorded_files(tmp_path,
     assert namespace.search_locations == (archive / "zipnsprobe",)
     assert (namespace.kind, namespace.distributions) == ("distribution", ("zipdist",))
     assert "zipnsprobe" not in sys.modules
+
+
+def test_distribution_file_reads_a_recorded_file_or_an_editable_project(tmp_path):
+    name = "acme/invoice/pyproject.toml"
+    wheel = distribution(tmp_path / "site", "wheel", [name, "acme/invoice/gone.toml"])
+    shipped = tmp_path / "site" / name
+    shipped.parent.mkdir(parents=True)
+    shipped.write_text("")
+    assert distribution_file(wheel, name) == shipped
+    assert distribution_file(wheel, name, project="pyproject.toml") == shipped
+    with pytest.raises(ImproperlyConfigured, match="'wheel' does not ship 'acme/other.toml'"):
+        distribution_file(wheel, "acme/other.toml")
+    # Recorded but no longer on disk.
+    with pytest.raises(ImproperlyConfigured, match="'wheel' does not ship 'acme/invoice/gone.toml'"):
+        distribution_file(wheel, "acme/invoice/gone.toml")
+
+    project = tmp_path / "source"
+    (project / "acme/invoice").mkdir(parents=True)
+    (project / "acme/invoice/pyproject.toml").write_text("")
+    (project / "pyproject.toml").write_text("")
+    editable = distribution(tmp_path / "editable", "editable", project=project)
+    assert distribution_file(editable, name) == project / name
+    assert distribution_file(editable, name, project="pyproject.toml") == project / "pyproject.toml"
+    with pytest.raises(ImproperlyConfigured, match="'editable' has no file 'absent.toml' at "):
+        distribution_file(editable, "absent.toml")
+
+    # A built install that omits the file is not repaired from its source directory.
+    built = distribution(tmp_path / "built", "built", project=project)
+    (tmp_path / "built/built.dist-info/direct_url.json").write_text(
+        json.dumps({"url": project.as_uri(), "dir_info": {}})
+    )
+    with pytest.raises(ImproperlyConfigured, match="does not ship"):
+        distribution_file(built, name)
+    assert "acme" not in sys.modules
+
+
+@pytest.mark.parametrize("name", ["", "/etc/hosts", "../outside"])
+def test_distribution_file_refuses_paths_outside_the_distribution(tmp_path, name):
+    owner = distribution(tmp_path / "site", "owner", project=tmp_path)
+    with pytest.raises(ImproperlyConfigured, match="relative path"):
+        distribution_file(owner, name)
+    with pytest.raises(ImproperlyConfigured, match="relative path"):
+        distribution_file(owner, "file", project=name)

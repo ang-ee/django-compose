@@ -48,13 +48,15 @@ keywords are:
 | --- | --- | --- |
 | `concrete=True` | Generate a new concrete model identity | No |
 | `extends="label.Model"` | Contribute an extension class to that identity | No |
+| `extends=AbstractBase` | Contribute it to every source model inheriting from that class | No |
 | `inherits="label.Model"` | Generate a concrete child of a multi-table parent | No |
 | `demands="label.Model"` | Require this concrete ancestor | Yes |
 
 `concrete`, `extends` and `inherits` are mutually exclusive, including an explicit
 `concrete=False`. `inherits` implies concrete; it cannot repeat `concrete`.
 `demands` can accompany any declaration or none. References use Django's lazy
-`app_label.Model` form. Invalid combinations or references fail at native class
+`app_label.Model` form. `extends` alone also takes a class, which must be an abstract
+model that declares no concrete identity. Invalid combinations or references fail at native class
 creation, including factories passing keywords to `type()`.
 
 Every declaration must explicitly set `Meta.abstract = True`. The keywords store
@@ -68,8 +70,13 @@ ordinary native models and abstract helpers carrying only inherited concrete or
 extension markers do not become declarations. A concrete class with its own
 composition markers is rejected.
 
-Generated bases are extension classes in selected app/declaration order, the
-source model, then its concrete parent. Django clones fields and resolves the
+An extension of a class applies to each source model whose declaration is a subclass of
+it, except where the declaration or a concrete ancestor already has that extension. A
+class no source model inherits from is valid and contributes nothing.
+
+Generated bases are the extensions of a class, then those naming the model, each in
+selected app/declaration order, the source model, then its concrete parent. An extension
+that subclasses another one precedes it. Django clones fields and resolves the
 native method-resolution order. Shared abstract ancestry contributes once. The
 first extension manager overrides a source manager; distinct extensions
 claiming one manager name fail. Field-name, attname, same-table database-column,
@@ -80,6 +87,9 @@ parent links and their attnames, before artifact hooks or ready callbacks.
 Unknown targets,
 parent or module dependency cycles, and unmet ancestor demands fail explicitly.
 
+The generated class has the source's docstring, or an empty one when the source has
+none. Extension and parent docstrings are not used.
+
 The source's `Meta` is preserved. Extension classes may author native
 `constraints`, `abstract` and `app_label` options; other authored native options
 are refused. Constraint selection preserves shared ancestry and rejects duplicate
@@ -89,7 +99,12 @@ effective names using Django's interpolation rules.
 `parent(source)`, `contributed_fields(source)` and
 `contributed_field_origins(source)`. Generated models expose
 `compose_contributed_field_origins` as sorted `(field_name, declaring_app_name)`
-pairs. See [model examples](models.md) for usage.
+pairs. The methods taking a source also accept its generated model. See
+[model examples](models.md) for usage.
+
+`django_compose.inheritance` reads Django's multi-table inheritance metadata and rows for
+any loaded model. Its [guide](models.md#find-a-models-children-and-parents) states the
+rules for proxies, unmanaged models, several parents, caches and database routing.
 
 ## Application selection
 
@@ -101,7 +116,7 @@ labels. It does not expand dependencies.
 
 The base `django_compose.components.enabled_apps(roots, *, group=None) -> Closure`
 uses a nonempty group for distribution activation. Without a group it skips
-distribution metadata while retaining native `requires_apps` edges. An explicitly
+distribution metadata and the roots are the whole selection. An explicitly
 empty or invalid group fails. Its frozen result has
 `entries: tuple[str, ...]` in dependency order, `roots: tuple[str, ...]` of authored
 root app names, and `required: frozenset[str]` of dependency-only app names.
@@ -113,14 +128,26 @@ Each exact app/config entry is resolved once per call; later calls resolve afres
 Each participating distribution declares exactly one group entry point, keyed
 by native `AppConfig.name`, whose value is a native app/config string. Active
 installed `Requires-Dist` requirements evaluated with `extra=""` select providers
-in the same group. Selected configs' `requires_apps` entries are also followed.
+in the same group; they are the only dependency declaration followed. Other Django
+apps a component uses are the project's to list among its roots.
 Explicit root configs override dependency defaults. A plain root outside the
 group has no metadata-based activation expansion. Installation alone never
 activates a component or an optional extra. A component can contain only resources:
 an importable app package is sufficient, with no custom AppConfig, models or hooks.
 App-less and multi-app components are outside the current selection contract.
 
-Competing providers/configs, invalid entry-point identities, duplicate labels,
+With a group, a root without a provider whose app directory holds a `pyproject.toml`
+naming a `[project]` that is not installed fails, naming the package; an unreadable
+document fails too. An installed project outside the group, a document that another
+installed distribution records as its file, and one without a project name leave it an
+ordinary Django app. Parent directories are not searched.
+
+`sources.distribution_file(distribution, name, *, project=None) -> Path` returns the
+file `RECORD` lists as `name`. When an editable install does not list it, it returns
+`project`, by default `name`, in the PEP 610 project directory. An absent file, or a path
+that is absolute or contains `..`, raises `ImproperlyConfigured`. Nothing is imported.
+
+Competing providers, invalid entry-point identities, duplicate labels,
 missing active installed requirements and cycles fail. The selector reads
 installed metadata; it does not install packages or compose settings. See
 [installed components](components.md) for complete package examples.
@@ -242,6 +269,12 @@ mutates list/dict templates: once erased from both value and history, their
 reference origins cannot be recovered from already-expanded metadata. See the
 [native loader handoff](configuration.md#native-yamlconf-loader-handoff).
 
+`conf.resolve_path(value, *, base=None) -> Path` expands `~`, anchors a relative path at
+`base` or the working directory, and follows symlinks, without requiring the target.
+A non-path or empty value raises `ImproperlyConfigured`. The compiler does not apply it
+to its own settings: `COMPOSE_OUTPUT_DIR` enters the digest as authored and its symlinks
+are refused, and watch paths keep theirs so that a changed link is noticed.
+
 Low-level `snapshot(entries, *, namespace=..., ...) -> Snapshot` remains available
 for integrations needing immutable input inspection. Serving helpers project
 native configs/history from that snapshot; project settings use `configure` to
@@ -332,6 +365,16 @@ hooks, and finalizes in the final `ready()` callback:
 5. Earlier native ready callbacks run, then the final build config renders `ready`
    artifacts with the native app registry and finalizes the record. A check performs
    no mutation.
+
+After every app has loaded its models and before any `ready()` callback, in both
+serving and build modes, each `concrete` or `inherits` declaration's name is
+replaced by its generated model in every loaded module of the declaring app that
+exports it under that name; a module of an app nested in another app's package belongs
+to the nested app. Builds do this after emission, so the compiler reads
+the authored declarations. Extensions, helpers and names in other apps' modules are
+unchanged. A Django model signal already connected with a declaration as its sender
+raises `ImproperlyConfigured`. See
+[using the generated model](models.md#use-the-generated-model).
 
 All native `ready()` callbacks see concrete models and models-phase files.
 `BuildComposeConfig.ready()` additionally compares native migration history in
@@ -524,7 +567,7 @@ SECONDS` waits for every configured database first.
 
 `migrations.check_native_history(apps, *, labels)` compares native graph state
 with effective composed state without database access. `migrations.history_labels()`
-reads retained labels from the build record. Compiler revision is 2; the receipt
+reads retained labels from the build record. Compiler revision is 3; the receipt
 schema is unchanged. For the prerelease cutoff and retained historical files,
 see [upgrade guidance](migrations.md#upgrade-from-the-removed-prerelease-protocol).
 
@@ -798,6 +841,8 @@ composed fields, relations, managers, methods, properties, generics and ancestor
 demands, while retaining native diagnostics. Effective member access follows the
 generated class's native MRO, including an extension overriding an existing source
 member; authored bodies and override checks retain their original signatures.
+An extension naming a model is typed as that model in its own body. An extension of a
+class has only the members it inherits, and is not checked against each model's overrides.
 The [typing guide](dependencies.md#advanced-typing) documents the remaining
 read-only-to-writable property limitation. It tracks source dependencies for
 cold, warm and incremental analysis. Its extra pins the supported published
@@ -813,4 +858,5 @@ packaging and django-yamlconf are base dependencies; typing is optional.
 `typing.CompositionPlugin.project_model` projects native generated model classes
 into django-stubs TypeInfo in memory, including missing runtime-module symbols.
 It writes no source or stub files; custom constructor/generic specialization stays
-with the dependency's native field owner.
+with the dependency's native field owner. A class statement or a module-level assignment
+of the model's name, such as one from a model factory, is authoritative and is not projected.

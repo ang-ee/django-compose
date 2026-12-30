@@ -8,8 +8,8 @@ methods to another app's model, contribute settings, and supply optional build
 or startup hooks.
 
 Use it when projects share apps but need different combinations of features.
-Your project selects its root apps in `INSTALLED_APPS`; django-compose includes
-their declared app dependencies. Installing a package alone does not enable it.
+Your project selects its root apps in `INSTALLED_APPS`; django-compose can
+add the component apps their packages require. Installing a package alone does not enable it.
 
 ```text
 installed app packages + project settings → compose → Django models and app configs
@@ -42,9 +42,10 @@ class Rating(Composable, extends="catalog.Item"):
 ```
 
 With both apps enabled, the generated `catalog.Item` has `title` and `rating` in
-one table. `Rating` adds no table of its own. After Django setup, retrieve the
-concrete class with `apps.get_model("catalog", "Item")` and use its normal manager
-and queryset. The source declarations remain abstract.
+one table. `Rating` adds no table of its own. In views and other code,
+`from catalog.models import Item` gives that generated model, with its normal
+manager and queryset. A `models.py` refers to it as `"catalog.Item"` instead; see
+[using the generated model](https://github.com/ang-ee/django-compose/blob/main/docs/models.md#use-the-generated-model).
 
 The [model guide](https://github.com/ang-ee/django-compose/blob/main/docs/models.md)
 also covers `inherits` for Django multi-table inheritance and `demands` for

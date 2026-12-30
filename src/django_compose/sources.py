@@ -10,9 +10,11 @@ from dataclasses import dataclass, replace
 from importlib import metadata
 from importlib.machinery import BuiltinImporter, FrozenImporter, ModuleSpec, PathFinder
 from itertools import chain
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Protocol
 from urllib.parse import unquote, urlsplit
+
+from django.core.exceptions import ImproperlyConfigured
 
 
 class AppSource(Protocol):
@@ -51,13 +53,18 @@ class SourceResolver:
         return metadata.distributions() if self._distributions is None else self._distributions
 
     @staticmethod
-    def _project(distribution: metadata.Distribution) -> Path | None:
-        """The local project directory a PEP 610 ``dir_info`` install records, if any."""
+    def _project(distribution: metadata.Distribution, *, editable: bool = False) -> Path | None:
+        """The local project directory a PEP 610 ``dir_info`` install records, if any.
+
+        With ``editable``, only an editable install's.
+        """
         direct = distribution.read_text("direct_url.json")
         if direct:
             try:
                 direct_url = json.loads(direct)
                 url = urlsplit(direct_url.get("url", ""))
+                if editable and direct_url.get("dir_info", {}).get("editable") is not True:
+                    return None
                 if "dir_info" in direct_url and url.scheme == "file" and url.netloc in ("", "localhost"):
                     return Path(unquote(url.path)).resolve()
             except ValueError, TypeError, AttributeError:
@@ -203,3 +210,35 @@ def resolve_module(module: str, entries: Iterable[AppSource] = ()) -> ModuleSour
 
 def distribution_names(path: Path) -> tuple[str, ...]:
     return SourceResolver().distribution_names(path)
+
+
+def distribution_file(distribution: metadata.Distribution, name: str, *, project: str | None = None) -> Path:
+    """Return the file an installed distribution ships as ``name``, without importing it.
+
+    ``name`` is the path relative to the installation, as ``RECORD`` lists it, such as
+    ``acme/invoice/pyproject.toml``. An editable install does not list its package files:
+    there the file is read from the project directory PEP 610 records, at ``project``,
+    which defaults to ``name``. Any other install that does not list the file fails, even
+    beside its source, since the built package lacks it.
+    """
+    for relative in (name, project):
+        if relative is not None and (
+            not relative or PurePosixPath(relative).is_absolute() or ".." in PurePosixPath(relative).parts
+        ):
+            raise ImproperlyConfigured(f"A distribution file needs a relative path, got {relative!r}")
+    path = next(
+        (
+            Path(str(distribution.locate_file(file)))
+            for file in distribution.files or ()
+            if file.as_posix() == name
+        ),
+        None,
+    )
+    if path is None and (root := SourceResolver._project(distribution, editable=True)) is not None:
+        path = root / (project or name)
+    owner = distribution.metadata["Name"]
+    if path is None:
+        raise ImproperlyConfigured(f"Distribution {owner!r} does not ship {name!r}")
+    if not path.is_file():
+        raise ImproperlyConfigured(f"Distribution {owner!r} has no file {name!r} at {path}")
+    return path

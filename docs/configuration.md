@@ -85,9 +85,9 @@ configure(globals())
 ```
 
 `configure` updates the namespace and returns `None`. Use native app names or
-AppConfig paths in `INSTALLED_APPS`. App dependencies use `requires_apps` and,
-optionally, installed metadata selected by `COMPOSE_COMPONENT_GROUP`; see
-[app selection](components.md). Installation alone enables no apps.
+AppConfig paths in `INSTALLED_APPS`, including every Django app your apps use, such
+as auth and contenttypes. `COMPOSE_COMPONENT_GROUP` optionally adds the components
+that installed package metadata requires; see [app selection](components.md). Installation alone enables no apps.
 
 Set any native `MIGRATION_MODULES` overrides before configuring. For example,
 `{"catalog": "catalog.migrations"}` selects source-owned history, while
@@ -96,18 +96,17 @@ Set any native `MIGRATION_MODULES` overrides before configuring. For example,
 
 ## shop/urls.py
 
-Define a normal Django view and URL. Model lookup happens when a request arrives,
-after app population has registered the generated model:
+Define a normal Django view and URL. Django loads URLs after its apps, so the
+import gives the [generated model](models.md#use-the-generated-model):
 
 ```python
 # shop/urls.py
-from django.apps import apps
+from catalog.models import Product
 from django.http import JsonResponse
 from django.urls import path
 
 
 def products(request):
-    Product = apps.get_model("catalog", "Product")
     return JsonResponse({"products": list(Product.objects.values("id", "title"))})
 
 
@@ -156,7 +155,7 @@ python manage.py compose
 python manage.py makemigrations catalog
 python manage.py migrate
 python manage.py compose --check
-python manage.py shell -c "from django.apps import apps; Product = apps.get_model('catalog', 'Product'); print(Product.objects.create(title='Notebook').title)"
+python manage.py shell -c "from catalog.models import Product; print(Product.objects.create(title='Notebook').title)"
 ```
 
 `compose` creates `runtime/catalog/models.py` and its generated AppConfig. Django's
@@ -237,6 +236,22 @@ app's callback. Load deployment secrets through the project's normal settings
 mechanism. Structural build inputs cannot use these overlays; the
 [settings contract](SPEC.md#settings-and-snapshots) defines precedence, reference
 expansion and environment-provenance checks.
+
+## Resolve settings paths
+
+`conf.resolve_path` turns a path from a settings file or the environment into an absolute
+`Path`. The target need not exist:
+
+```python
+from django_compose.conf import resolve_path
+
+MEDIA_ROOT = resolve_path("data/media", base=BASE_DIR)
+```
+
+It accepts a string or path-like object and expands a leading `~`. A relative path starts
+at `base`, or at the process's working directory when you give none, so pass `base` for a
+setting that must not depend on where a command runs. Symlinks are followed. An empty
+value, or one that is not a path, raises `ImproperlyConfigured`.
 
 ## Choose fingerprint inputs
 

@@ -29,8 +29,8 @@ class Item(Composable, concrete=True):
 ```
 
 `concrete=True` generates the registered `catalog.Item`, normally stored in
-`catalog_item`. The source class remains abstract. Its native `Meta` options,
-fields and methods carry into the generated model.
+`catalog_item`. Its native `Meta` options, fields and methods carry into the
+generated model, which is what [other code imports](#use-the-generated-model).
 
 ## Extend that model in another app
 
@@ -61,6 +61,46 @@ The extension is an extra abstract base of the generated model. This lets an
 optional app contribute to a shared model without editing the app that defines
 it. It differs from putting a ForeignKey to an independent `Rating` model: here
 the rating is a column on each item.
+
+### Extend every model with a shared base
+
+`extends` also takes an abstract base class itself. The extension then reaches every
+composed model, in every selected app, whose declaration inherits from that class:
+
+```python
+from django.db import models
+from django_compose.models import Composable
+from shared.models import BaseModel
+
+
+class Owned(Composable, extends=BaseModel):
+    owner = models.CharField(max_length=100, blank=True)
+
+    class Meta:
+        abstract = True
+```
+
+- An extension of a base comes before the extensions that name the model, and both come
+  before the model's own declaration. Its `save()` therefore runs first. An extension
+  built on another one comes before it, wherever either is declared.
+- A model whose own declaration already subclasses the extension keeps it in that place.
+- Subclass `Composable` unless the extension uses what the base defines. If it does,
+  subclass the base, `class Owned(BaseModel, extends=BaseModel)`, so that type checkers
+  know those members. The extension then carries the base's fields too, so a model that
+  redefines one is refused, and a model that removes one with `name = None` gets it back.
+- A manager on the extension becomes the default manager of each model reached, before the
+  model's own `objects`, unless the model sets `Meta.default_manager_name`.
+- A child declared with `inherits` does not get the extension again when its concrete
+  parent, or a parent further up, already has it. It inherits it from that parent, so a
+  method the child's own declaration or its own extensions define runs **before** the
+  extension's. A rule the extension enforces in `save()` is skipped when a child's
+  `save()` does not call `super()`.
+- Fields and constraints are added to each model reached, so each gets a migration. Use
+  `%(app_label)s` and `%(class)s` in constraint names and in a relation's `related_name`.
+- A base that no selected model inherits from is accepted and adds nothing. Without the
+  app declaring the extension, nothing of it remains in the generated models.
+- `extends=Composable` reaches every composed model. The class of one composed model is
+  refused: name that model, as in `extends="catalog.Item"`.
 
 ## Create a child with its own table
 
@@ -93,9 +133,8 @@ model; `inherits` creates a concrete child of that model.
 After compose, native migration authoring/application, and Django setup:
 
 ```python
-from django.apps import apps
+from catalog.models import DigitalItem
 
-DigitalItem = apps.get_model("catalog", "DigitalItem")
 item = DigitalItem.objects.create(
     title="An ebook", rating=5, download_url="https://example.com/book.pdf"
 )
@@ -135,18 +174,71 @@ extension classes. `concrete`, `extends` and `inherits` apply only to the class
 that declares them. A helper subclass with no own declaration stays a helper.
 `demands` may accompany another keyword or stand alone on an abstract base.
 
-## Use the generated model and lazy relations
+## Use the generated model
 
-The app registry returns the concrete model after project setup:
+In code that loads after your models, such as views, forms, admin and tests, import a
+model from the app that declares it, as in any Django project:
 
 ```python
-from django.apps import apps
+from catalog.models import Item
 
-Item = apps.get_model("catalog", "Item")
+Item.objects.filter(rating__gte=4)
 ```
 
-The authored `catalog.models.Item` is still abstract. Use lazy string references
-for model relationships. For example, in the same selected catalog app:
+This `Item` is the generated model, with the fields and methods of every selected
+extension, such as `rating`. It is the same class as
+`apps.get_model("catalog", "Item")`, which still works.
+
+**The class you import is not the one written in the file.** Once every app has
+loaded its models, and before any `AppConfig.ready()` runs, django-compose
+replaces the name `Item` in `catalog.models` with the generated model. The same
+happens in any other loaded module of the `catalog` app that exports it under that
+name, such as a `models/` package's `__init__.py` and its `models/item.py`. This
+applies to declarations with `concrete=True` or `inherits`. Extensions, mixins and
+other abstract classes stay as written.
+
+Never import from the generated output folder, `runtime` in these examples. Its
+name is a project setting, so a reusable app cannot rely on it.
+
+### Inside `models.py`
+
+A `models.py` loads before the replacement. A model imported there at the top, or
+declared in the same file, is still the abstract declaration while the file runs. The
+same goes for every module a `models.py` imports, such as `managers.py` or
+`services.py`: a model of another app imported at its top stays abstract there.
+
+| Task | Write | Otherwise |
+| --- | --- | --- |
+| Link to a model | `models.ForeignKey("catalog.Item", ...)` | Django refuses a relation to an abstract class |
+| Use another app's model in a method | `from catalog import models as catalog` at the top, then `catalog.Item` in the method | With `from catalog.models import Item` at the top, `Item` stays abstract, and `Item.objects` raises `AttributeError` |
+| Connect a model signal | `@receiver(post_save, sender="catalog.Item")`, or connect in `AppConfig.ready()` | The receiver would never run, so django-compose refuses to start |
+| Call the parent method | `super().save()` | `super(Item, self).save()` calls itself until Python raises `RecursionError`. So does `catalog.Item.save(self)` in an extension of `Item` |
+
+The signal check covers Django's own model signals, such as `post_save`. A custom
+`Signal` connected with `sender=Item` at the top of a `models.py` is not detected
+and silently never runs. Connect those in `ready()`.
+
+Importing the module works because `catalog.Item` is looked up each time the method
+runs, after the replacement:
+
+```python
+from catalog import models as catalog
+
+
+class Shelf(Composable, concrete=True):
+    class Meta:
+        abstract = True
+
+    def item_count(self) -> int:
+        return catalog.Item.objects.count()
+```
+
+Code that runs while the file loads, such as a class attribute `model = catalog.Item`
+or a default argument, still gets the abstract declaration.
+
+A method may use a model declared in its own file by its plain name, for the same reason.
+
+For example, in the same catalog app:
 
 ```python
 class Bookmark(Composable, concrete=True):
@@ -156,15 +248,65 @@ class Bookmark(Composable, concrete=True):
         abstract = True
 ```
 
-Django resolves `catalog.Item` to the registered concrete model. Do not construct
-relations to the imported abstract declaration.
+Django resolves `catalog.Item` to the generated model.
+
+## Find a model's children and parents
+
+`inherits` creates ordinary Django multi-table inheritance.
+`django_compose.inheritance` reads it, for generated and hand-written models alike.
+Use it once Django has loaded all models, such as in `ready()` or a request.
+
+These functions read model metadata and query nothing:
+
+| Function | Returns |
+| --- | --- |
+| `concrete_children(model)` | The models whose own parent link points at `model`, in label order |
+| `concrete_family(model)` | `model` with every ancestor, descendant and sibling, in label order |
+| `nearest_ancestor(model, candidates)` | `model` or its nearest ancestor among `candidates`, or `None` |
+| `child_accessor(parent, child)` | The attribute name Django uses on a parent row for its direct child row |
+
+- A **proxy** stands for its concrete model and is never listed.
+- An **unmanaged** relative is not listed, because Django does not create its table.
+  Managed models below it are. You can still pass an unmanaged model to any function.
+- A model with **several concrete parents** is a child of each, which also makes them
+  one family.
+
+These two read rows:
+
+```python
+from django_compose.inheritance import child_row, most_derived_row
+
+book = child_row(item, Book)      # the Book for this item, or None
+actual = most_derived_row(item)   # the item's most specific row, or item itself
+```
+
+`child_row` follows the declared parent links, so it also finds a child with its own
+primary key, a grandchild, or a sibling through their shared parent. A row that is
+already a `Book` is returned as it is.
+
+- **Prefetched rows:** a direct child loaded by `select_related` or `prefetch_related`
+  is used without a query, including when it was found absent and when a `Prefetch`
+  queryset filtered it.
+- **Database:** otherwise the child's base manager reads the database Django routes to
+  for that row, by default the one the row came from.
+- **Your own queryset:** `child_row(item, Book, queryset=Book.objects.visible_to(user))`
+  always queries, so its filters and database decide the result and prefetched rows are
+  ignored. Access policy stays with the caller: without a queryset, none is applied.
+
+`most_derived_row` tries the managed descendants with the most ancestors first, then by label,
+with at most one query each. If an item has rows in several branches, the first one
+found is returned.
 
 ## Native behavior and composition errors
 
-The generated class lists extension bases in selected-app/declaration order,
-followed by the original abstract model and then its concrete parent. Python
+The generated class lists extensions of a shared base, then those naming the model,
+each in selected-app/declaration order, followed by the original abstract model and then its concrete parent. Python
 resolves methods and properties through the resulting MRO. Use cooperative
 `super()` where multiple bases participate in a method.
+
+The generated class has the docstring of the original declaration, never that of an
+extension. Without one its docstring is empty, so tools that show model docstrings,
+such as a GraphQL schema, have nothing to show.
 
 Managers remain native Django managers. An extension manager overrides a manager
 of the same name on the original declaration. Two extensions declaring distinct

@@ -5,11 +5,25 @@ import logging
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from django.core.exceptions import ImproperlyConfigured
 
 from django_compose import conf
+
+GROUP = "confapp.components"
+
+
+def components(root, requirements):
+    """Install metadata declaring each app a component that requires the named apps."""
+    for name, required in requirements.items():
+        directory = root / f"{name}-1.0.dist-info"
+        directory.mkdir()
+        requires = "".join(f"Requires-Dist: {dependency}\n" for dependency in required)
+        (directory / "METADATA").write_text(f"Metadata-Version: 2.3\nName: {name}\nVersion: 1.0\n{requires}")
+        (directory / "entry_points.txt").write_text(f"[{GROUP}]\n{name} = {name}\n")
+    importlib.invalidate_caches()
 
 
 @pytest.fixture
@@ -83,10 +97,7 @@ def settings(namespace):
     return {'CALLBACK_ORDER': tuple(namespace['ITEMS'])}
 """)
     root = output.parent
-    (root / consumer / "apps.py").write_text(
-        "from django.apps import AppConfig\n"
-        f"class Config(AppConfig):\n    name = {consumer!r}\n    requires_apps = ({dependency!r},)\n"
-    )
+    components(root, {dependency: (), consumer: (dependency,)})
     ns.update(
         INSTALLED_APPS=[consumer],
         VALUE="authored",
@@ -96,7 +107,7 @@ def settings(namespace):
         COMPOSE_ENV_PREFIXES=["TASK_"],
         MIGRATION_MODULES={"retained": None},
     )
-    closure = conf.enabled_apps(ns["INSTALLED_APPS"])
+    closure = conf.enabled_apps(ns["INSTALLED_APPS"], group=GROUP)
     monkeypatch.setenv("TASK_LIMIT", "7")
     monkeypatch.delenv("DJANGO_COMPOSE_MODE")
 
@@ -292,6 +303,7 @@ configure(globals())
             """
 import importlib.abc
 import sys
+from pathlib import Path
 class BlockCompiler(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname in {'django_compose.build', 'django_compose.model_composition'}:
@@ -365,10 +377,14 @@ def test_authored_explicit_roots_survive_dependency_expansion(project, tmp_path)
     dependency = app()
     root = app()
     (tmp_path / root / "apps.py").write_text(f"""from django.apps import AppConfig
-class Chosen(AppConfig):
+class Default(AppConfig):
     name = {root!r}
-    requires_apps = ({dependency!r},)
+    default = True
+class Chosen(Default):
+    default = False
 """)
+    components(tmp_path, {dependency: (), root: (dependency,)})
+    ns["COMPOSE_COMPONENT_GROUP"] = GROUP
     selected = f"{root}.apps.Chosen"
     ns["INSTALLED_APPS"] = (selected,)
     conf.configure(ns)
@@ -712,10 +728,8 @@ def test_configure_retains_resolved_dependencies_without_reactivation(project, m
     app, ns = project
     dependency = app()
     consumer = app()
-    (Path(ns["COMPOSE_OUTPUT_DIR"]).parent / consumer / "apps.py").write_text(
-        "from django.apps import AppConfig\n"
-        f"class Config(AppConfig):\n    name = {consumer!r}\n    requires_apps = ({dependency!r},)\n"
-    )
+    components(Path(ns["COMPOSE_OUTPUT_DIR"]).parent, {dependency: (), consumer: (dependency,)})
+    ns["COMPOSE_COMPONENT_GROUP"] = GROUP
     ns["INSTALLED_APPS"] = [consumer]
     native_enabled_apps = conf.enabled_apps
     calls = []
@@ -759,10 +773,8 @@ def settings(namespace):
         "from django.apps import AppConfig\n"
         f"class ForeignConfig(AppConfig):\n    name = {foreign!r}\n    label = 'custom_foreign'\n"
     )
-    (root / consumer / "apps.py").write_text(
-        "from django.apps import AppConfig\n"
-        f"class ConsumerConfig(AppConfig):\n    name = {consumer!r}\n    requires_apps = ({foreign!r},)\n"
-    )
+    components(root, {foreign: (), consumer: (foreign,)})
+    ns["COMPOSE_COMPONENT_GROUP"] = GROUP
     ns["INSTALLED_APPS"] = [consumer]
     native_create = AppConfig.create
     activations = []
@@ -869,3 +881,25 @@ def test_removed_command_context_setting_fails_before_output_verification(projec
     namespace["COMPOSE_COMMAND_CONTEXT"] = value
     with pytest.raises(ImproperlyConfigured, match="utility_class"):
         conf.configure(namespace)
+
+
+def test_resolve_path_anchors_expands_and_follows(tmp_path, monkeypatch):
+    home, work = tmp_path / "home", tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    (tmp_path / "link").symlink_to(home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(work)
+    root = tmp_path.resolve()
+    assert conf.resolve_path("~/data") == conf.resolve_path(Path("~/data"), base=work) == root / "home/data"
+    assert conf.resolve_path("missing/../data") == root / "work/data"
+    assert conf.resolve_path("data", base="~") == root / "home/data"
+    assert conf.resolve_path("data", base="nested") == root / "work/nested/data"
+    assert conf.resolve_path(home / "data", base=work) == root / "home/data"
+    assert conf.resolve_path(tmp_path / "link/missing") == root / "home/missing"
+
+
+@pytest.mark.parametrize("value", [None, 1, True, b"data", "", ["data"], "nul\0byte", "~no-such-user-here/x"])
+def test_resolve_path_refuses_what_is_not_a_path(value):
+    with pytest.raises(ImproperlyConfigured, match="path"):
+        conf.resolve_path(value)

@@ -4,8 +4,8 @@ Compose reusable Django apps into a runnable project.
 
 `catalog` declares an abstract `Item`; `reviews` adds a rating and method.
 Both are installable example distributions in `compose.example`. The project
-selects only `reviews`; its Requires-Dist activates catalog, whose
-`requires_apps` selects Django auth/contenttypes. No other framework is needed.
+selects `reviews`, whose Requires-Dist activates catalog, and lists the Django
+auth and contenttypes apps catalog uses. No other framework is needed.
 
 Follow the [quick start](../../docs/quickstart.md) from the checkout root. Install
 both local app distributions before composing. Then, from this directory:

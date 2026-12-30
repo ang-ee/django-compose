@@ -45,15 +45,14 @@ def installed(tmp_path, monkeypatch):
     monkeypatch.setattr(metadata, "distribution", distribution)
 
     class Installed:
-        def app(self, name, *, configs="", requires=(), label=None):
+        def app(self, name, *, configs="", label=None):
             package = tmp_path / name
             package.mkdir()
             (package / "__init__.py").write_text("")
             (package / "models.py").write_text("raise RuntimeError('models imported before setup')\n")
-            if configs or requires or label:
+            if configs or label:
                 body = "from django.apps import AppConfig\n"
                 body += f"class DefaultConfig(AppConfig):\n    name = {name!r}\n"
-                body += f"    requires_apps = {requires!r}\n"
                 if label:
                     body += f"    label = {label!r}\n"
                 body += configs
@@ -200,18 +199,18 @@ def test_empty_supplied_metadata_still_returns_the_native_immutable_index():
 
 
 def test_closure_uses_provider_metadata_across_package_names_and_is_frozen(installed):
-    root = installed.app("selection_root", requires=("selection_native",))
+    root = installed.app("selection_root")
     dependency = installed.app("selection_dependency")
     native = installed.app("selection_native")
     installed.distribution("unrelated-publisher", app=dependency)
     installed.distribution("root-provider", app=root, requires=("unrelated_publisher>=1", "ordinary-library"))
     installed.distribution("ordinary-library")
-    closure = enabled_apps((root,), group=GROUP)
-    assert closure.entries == (dependency, native, root)
-    assert closure.roots == (root,)
-    assert closure.required == {dependency, native}
+    closure = enabled_apps((native, root), group=GROUP)
+    assert closure.entries == (native, dependency, root)
+    assert closure.roots == (native, root)
+    assert closure.required == {dependency}
     assert closure.components == {"root-provider": root, "unrelated-publisher": dependency}
-    assert closure.dependencies == {root: (dependency, native), dependency: (), native: ()}
+    assert closure.dependencies == {root: (dependency,), dependency: (), native: ()}
     assert not any(name.endswith(".models") for name in sys.modules if name.startswith("selection_"))
     with pytest.raises(FrozenInstanceError):
         closure.entries = ()
@@ -221,33 +220,17 @@ def test_roots_are_preselected_and_explicit_config_overrides_dependency_defaults
     root = installed.app("selection_root")
     target = installed.app(
         "selection_target",
-        requires=("selection_default_only",),
-        configs=(
-            "class SelectedConfig(DefaultConfig):\n"
-            "    default = False\n"
-            "    requires_apps = ('selection_selected_only',)\n"
-        ),
+        configs="class SelectedConfig(DefaultConfig):\n    default = False\n",
     )
-    selected_only = installed.app("selection_selected_only")
-    installed.app("selection_default_only")
     installed.distribution("root-dist", app=root, requires=("target-dist",))
     installed.distribution("target-dist", app=target)
     explicit = target + ".apps.SelectedConfig"
     closure = enabled_apps((root, explicit), group=GROUP)
-    assert closure.entries == (selected_only, explicit, root)
+    assert closure.entries == (explicit, root)
     assert closure.roots == (root, target)
-    assert closure.required == {selected_only}
+    assert closure.required == frozenset()
     assert closure.components == {"root-dist": root, "target-dist": target}
-    assert closure.dependencies == {root: (target,), target: (selected_only,), selected_only: ()}
-
-
-def test_root_explicit_config_overrides_requires_apps_config_choice(installed):
-    root = installed.app("selection_root", requires=("selection_target.apps.DefaultConfig",))
-    target = installed.app(
-        "selection_target", configs="class SelectedConfig(DefaultConfig):\n    default = False\n"
-    )
-    explicit = target + ".apps.SelectedConfig"
-    assert enabled_apps((root, explicit), group=GROUP).entries == (explicit, root)
+    assert closure.dependencies == {root: (target,), target: ()}
 
 
 def test_markers_use_extra_empty_and_do_not_activate_installed_optional_components(installed):
@@ -270,13 +253,12 @@ def test_markers_use_extra_empty_and_do_not_activate_installed_optional_componen
     assert closure.required == {"selection_disjunction", "selection_negated_extra"}
 
 
-def test_plain_root_has_no_package_based_expansion_but_honors_native_edges(installed):
-    plain = installed.app("selection_plain", requires=("selection_native",))
-    native = installed.app("selection_native")
+def test_plain_root_has_no_package_based_expansion(installed):
+    plain = installed.app("selection_plain")
     component = installed.app("selection_component")
     installed.distribution("plain-dist", requires=("component-dist", "absent-library"))
     installed.distribution("component-dist", app=component)
-    assert enabled_apps((plain,), group=GROUP).entries == (native, plain)
+    assert enabled_apps((plain,), group=GROUP).entries == (plain,)
 
 
 def test_other_groups_do_not_activate_and_invalid_explicit_group_fails(installed):
@@ -328,40 +310,23 @@ def test_group_requires_one_provider_and_one_entry_per_distribution(installed, s
         enabled_apps((root,), group=GROUP)
 
 
-def test_conflicting_dependency_configs_fail(installed):
-    root = installed.app(
-        "selection_root",
-        requires=("selection_target.apps.DefaultConfig", "selection_target.apps.OtherConfig"),
-    )
-    installed.app("selection_target", configs="class OtherConfig(DefaultConfig):\n    default = False\n")
-    with pytest.raises(ImproperlyConfigured, match="Conflicting app configs"):
-        enabled_apps((root,), group=GROUP)
-
-
 def test_duplicate_native_labels_and_duplicate_roots_fail(installed):
-    root = installed.app("selection_root", requires=("selection_other",), label="collision")
-    installed.app("selection_other", label="collision")
+    root = installed.app("selection_root", label="collision")
+    other = installed.app("selection_other", label="collision")
+    installed.distribution("root-dist", app=root, requires=("other-dist",))
+    installed.distribution("other-dist", app=other)
     with pytest.raises(ImproperlyConfigured, match="Duplicate app identity"):
         enabled_apps((root,), group=GROUP)
     with pytest.raises(ImproperlyConfigured, match="Duplicate app identity"):
         enabled_apps((root, root), group=GROUP)
 
 
-@pytest.mark.parametrize("metadata_edges", (False, True))
-def test_cycles_are_diagnosed_by_graphlib(installed, metadata_edges):
-    root = installed.app("selection_root", requires=() if metadata_edges else ("selection_other",))
-    installed.app("selection_other", requires=() if metadata_edges else (root,))
-    if metadata_edges:
-        installed.distribution("root-dist", app=root, requires=("other-dist",))
-        installed.distribution("other-dist", app="selection_other", requires=("root-dist",))
+def test_cycles_are_diagnosed_by_graphlib(installed):
+    root = installed.app("selection_root")
+    installed.app("selection_other")
+    installed.distribution("root-dist", app=root, requires=("other-dist",))
+    installed.distribution("other-dist", app="selection_other", requires=("root-dist",))
     with pytest.raises(ImproperlyConfigured, match="App dependency cycle:.*selection_"):
-        enabled_apps((root,), group=GROUP)
-
-
-@pytest.mark.parametrize("requires", ("selection_other", (None,), 12))
-def test_requires_apps_accepts_only_native_app_string_iterables(installed, requires):
-    root = installed.app("selection_root", requires=requires)
-    with pytest.raises(ImproperlyConfigured, match="requires_apps"):
         enabled_apps((root,), group=GROUP)
 
 
@@ -372,11 +337,10 @@ def test_instances_are_rejected(installed):
 
 
 def test_order_is_stable_across_metadata_and_requirement_order(installed, monkeypatch):
-    root = installed.app("selection_root", requires=("selection_z", "selection_a"))
-    for name in ("selection_z", "selection_a", root):
-        if name != root:
-            installed.app(name)
-        installed.distribution(name, app=name)
+    root = installed.app("selection_root")
+    for name in ("selection_z", "selection_a"):
+        installed.distribution(name, app=installed.app(name))
+    installed.distribution(root, app=root, requires=("selection_z", "selection_a"))
     first = enabled_apps((root,), group=GROUP)
     all_distributions = tuple(metadata.distributions())
     monkeypatch.setattr(metadata, "distributions", lambda: reversed(all_distributions))
@@ -408,14 +372,9 @@ def test_transitive_metadata_uses_entry_point_configs_without_enabling_requested
     root = installed.app("selection_root")
     middle = installed.app(
         "selection_middle",
-        configs=(
-            "class ComponentConfig(DefaultConfig):\n"
-            "    default = False\n"
-            "    requires_apps = ('selection_native',)\n"
-        ),
+        configs="class ComponentConfig(DefaultConfig):\n    default = False\n",
     )
     leaf = installed.app("selection_leaf")
-    native = installed.app("selection_native")
     optional = installed.app("selection_optional")
     installed.distribution("root-dist", app=root, requires=("middle-dist[optional]",))
     installed.distribution(
@@ -427,8 +386,8 @@ def test_transitive_metadata_uses_entry_point_configs_without_enabling_requested
     installed.distribution("leaf-dist", app=leaf)
     installed.distribution("optional-dist", app=optional)
     closure = enabled_apps((root,), group=GROUP)
-    assert closure.entries == (leaf, native, middle + ".apps.ComponentConfig", root)
-    assert closure.required == {leaf, native, middle}
+    assert closure.entries == (leaf, middle + ".apps.ComponentConfig", root)
+    assert closure.required == {leaf, middle}
     assert closure.components == {"leaf-dist": leaf, "middle-dist": middle, "root-dist": root}
     with pytest.raises(TypeError):
         closure.components["other"] = root
@@ -442,23 +401,22 @@ def test_invalid_explicit_groups_are_rejected(installed, group):
         enabled_apps((root,), group=group)
 
 
-def test_unset_group_resolves_native_graph_without_distribution_access(installed, monkeypatch):
-    root = installed.app("selection_root", requires=("selection_z", "selection_a.apps.DefaultConfig"))
-    installed.app("selection_z")
-    target = installed.app(
+def test_unset_group_selects_only_the_authored_roots_without_distribution_access(installed, monkeypatch):
+    root = installed.app("selection_root")
+    other = installed.app(
         "selection_a", configs="class SelectedConfig(DefaultConfig):\n    default = False\n"
     )
-    explicit = target + ".apps.SelectedConfig"
+    explicit = other + ".apps.SelectedConfig"
 
     def forbidden():
         raise AssertionError("unset group must not inspect distributions")
 
     monkeypatch.setattr(metadata, "distributions", forbidden)
     result = enabled_apps((root, explicit))
-    assert result.entries == (explicit, "selection_z", root)
-    assert result.required == {"selection_z"}
+    assert result.entries == (root, explicit)
+    assert result.required == frozenset()
     assert result.components == {}
-    assert result.dependencies == {root: (target, "selection_z"), target: (), "selection_z": ()}
+    assert result.dependencies == {root: (), other: ()}
 
 
 def test_installed_index_retains_native_metadata_without_importing_or_loading(installed, monkeypatch):
@@ -586,10 +544,11 @@ def test_raw_requirements_project_without_installed_providers(monkeypatch):
 
 
 def test_closure_dependency_projection_is_immutable_and_includes_leaf_apps(installed):
-    root = installed.app("selection_root", requires=("selection_z", "selection_a"))
-    installed.app("selection_z")
-    installed.app("selection_a")
-    closure = enabled_apps((root,))
+    root = installed.app("selection_root")
+    installed.distribution("root-provider", app=root, requires=("z-provider", "a-provider"))
+    installed.distribution("z-provider", app=installed.app("selection_z"))
+    installed.distribution("a-provider", app=installed.app("selection_a"))
+    closure = enabled_apps((root,), group=GROUP)
     assert closure.dependencies[root] == ("selection_a", "selection_z")
     assert closure.dependencies["selection_a"] == ()
     assert closure.dependencies["selection_z"] == ()
@@ -629,12 +588,11 @@ def test_closure_app_identities_reuse_selected_configs_without_reactivation(inst
         closure.app_entries = ()
 
 
-@pytest.mark.parametrize("group", (None, GROUP))
-def test_closure_resolves_shared_entries_once_and_keeps_native_configs_local(installed, monkeypatch, group):
+def test_closure_resolves_shared_entries_once_and_keeps_native_configs_local(installed, monkeypatch):
     shared = installed.app("selection_shared")
-    left = installed.app("selection_left", requires=(shared, shared))
-    right = installed.app("selection_right", requires=(shared,))
-    root = installed.app("selection_root", requires=(left, right, shared, shared))
+    left = installed.app("selection_left")
+    right = installed.app("selection_right")
+    root = installed.app("selection_root")
     requirements = {root: (left, right, shared), left: (shared,), right: (shared,), shared: ()}
     for name, dependencies in requirements.items():
         installed.distribution(name, app=name, requires=dependencies)
@@ -647,7 +605,7 @@ def test_closure_resolves_shared_entries_once_and_keeps_native_configs_local(ins
         return config
 
     monkeypatch.setattr(AppConfig, "create", create)
-    first = enabled_apps((root,), group=group)
+    first = enabled_apps((root,), group=GROUP)
     assert len(activations) == len(requirements)
     assert sorted(entry for entry, _ in activations) == sorted(requirements)
     first_configs = dict(activations)
@@ -655,7 +613,7 @@ def test_closure_resolves_shared_entries_once_and_keeps_native_configs_local(ins
     assert first.entries == (shared, left, right, root)
     activations.clear()
 
-    second = enabled_apps((root,), group=group)
+    second = enabled_apps((root,), group=GROUP)
     assert first == second
     assert len(activations) == len(requirements)
     assert sorted(entry for entry, _ in activations) == sorted(requirements)
@@ -668,9 +626,8 @@ def test_closure_resolves_distinct_native_aliases_even_with_root_override(instal
     target = installed.app(
         "selection_target", configs="class SelectedConfig(DefaultConfig):\n    default = False\n"
     )
-    default = target + ".apps.DefaultConfig"
     explicit = target + ".apps.SelectedConfig"
-    root = installed.app("selection_root", requires=(target, default, target, default))
+    root = installed.app("selection_root")
     installed.distribution("root-provider", app=root, requires=("target-provider",))
     installed.distribution("target-provider", app=target)
     native_create = AppConfig.create
@@ -683,7 +640,7 @@ def test_closure_resolves_distinct_native_aliases_even_with_root_override(instal
     monkeypatch.setattr(AppConfig, "create", create)
     closure = enabled_apps((root, explicit), group=GROUP)
     assert closure.entries == (explicit, root)
-    assert sorted(activations) == sorted((root, target, default, explicit))
+    assert sorted(activations) == sorted((root, target, explicit))
 
 
 def test_root_override_still_validates_native_dependency_config_collisions(installed):
@@ -695,15 +652,19 @@ def test_root_override_still_validates_native_dependency_config_collisions(insta
             "class SelectedConfig(DefaultConfig):\n    default = False\n"
         ),
     )
-    root = installed.app("selection_root", requires=(target,))
+    root = installed.app("selection_root")
+    installed.distribution("root-provider", app=root, requires=("target-provider",))
+    installed.distribution("target-provider", app=target)
     with pytest.raises(RuntimeError, match="more than one default AppConfig"):
-        enabled_apps((root, target + ".apps.SelectedConfig"))
+        enabled_apps((root, target + ".apps.SelectedConfig"), group=GROUP)
 
 
 def test_closure_configs_keep_dependency_order_and_tuple_immutability(installed):
     dependency = installed.app("native_owner_dependency")
-    root = installed.app("native_owner_root", requires=(dependency,))
-    closure = enabled_apps((root,))
+    root = installed.app("native_owner_root")
+    installed.distribution("root-provider", app=root, requires=("dependency-provider",))
+    installed.distribution("dependency-provider", app=dependency)
+    closure = enabled_apps((root,), group=GROUP)
     assert tuple(config.name for config in closure.app_configs) == (dependency, root)
     assert tuple(config.label for config in closure.app_configs) == tuple(
         entry.label for entry in closure.app_entries
@@ -768,7 +729,7 @@ def test_native_distribution_precedence_with_actual_dist_and_egg_info(tmp_path, 
 
 def test_isolated_selection_projects_existing_closure_and_keeps_native_configs_in_child(installed, capsys):
     dependency = installed.app("inspected_dependency", label="custom_dependency")
-    root = installed.app("inspected_root", requires=(dependency,))
+    root = installed.app("inspected_root", label="custom_root")
     installed.distribution("inspected-root", app=root, requires=("inspected-dependency",))
     installed.distribution("inspected-dependency", app=dependency)
     installed.distribution("inspected-disabled", app="must_not_import", entry="must_not_import.apps.Config")
@@ -875,9 +836,9 @@ assert os.environ['DJANGO_COMPOSE_MODE'] == 'write'
 
 @pytest.mark.parametrize("failure", ["cycle", "missing", "group"])
 def test_isolated_selection_retains_owner_diagnostics(installed, failure):
-    root = installed.app("inspected_failure", requires=("inspected_failure",) if failure == "cycle" else ())
-    if failure == "missing":
-        installed.distribution("inspected-failure", app=root, requires=("missing-inspection-dependency",))
+    root = installed.app("inspected_failure")
+    requirement = "inspected-failure" if failure == "cycle" else "missing-inspection-dependency"
+    installed.distribution("inspected-failure", app=root, requires=(requirement,))
     group = "" if failure == "group" else GROUP
     with pytest.raises(ImproperlyConfigured, match="cycle|missing installed distribution|group"):
         inspect_apps((root,), group=group)
@@ -940,3 +901,42 @@ def test_cli_passes_inspection_timeout_to_owner(monkeypatch, capsys):
     monkeypatch.setattr(components, "inspect_apps", inspect)
     assert main(["inspect-apps", "--timeout", "2.5", "--group", "test.components", "native.app"]) == 0
     assert json.loads(capsys.readouterr().out) == {"components": {"provider": "native.app"}}
+
+
+def test_enabled_source_package_that_is_not_installed_is_refused(installed, tmp_path):
+    app = installed.app("source_only")
+    document = tmp_path / app / "pyproject.toml"
+    document.write_text('[project]\nname = "Source_Only.addon"\n')
+    with pytest.raises(
+        ImproperlyConfigured,
+        match="source_only is enabled from source, but its package 'Source_Only.addon' is not installed",
+    ):
+        enabled_apps((app,), group=GROUP)
+    # Without a group no package metadata is read.
+    assert enabled_apps((app,)).entries == (app,)
+
+    # Installed outside the group, it is an ordinary Django app.
+    installed.distribution("source-only-addon")
+    importlib.invalidate_caches()
+    assert enabled_apps((app,), group=GROUP).components == {}
+
+
+def test_source_package_document_of_a_plain_app(installed, tmp_path):
+    app = installed.app("plain_app")
+    document = tmp_path / app / "pyproject.toml"
+    document.write_text("[tool.ruff]\nline-length = 100\n")
+    assert enabled_apps((app,), group=GROUP).entries == (app,)
+    document.write_text("[project\n")
+    with pytest.raises(ImproperlyConfigured, match="plain_app: cannot read .*pyproject.toml"):
+        enabled_apps((app,), group=GROUP)
+
+
+def test_source_document_shipped_by_a_distribution_of_another_name_is_accepted(installed, tmp_path):
+    app = installed.app("suite_a")
+    (tmp_path / app / "pyproject.toml").write_text('[project]\nname = "suite-a"\n')
+    installed.distribution("suite")
+    importlib.invalidate_caches()
+    with pytest.raises(ImproperlyConfigured, match="'suite-a' is not installed"):
+        enabled_apps((app,), group=GROUP)
+    (tmp_path / "suite-1.0.dist-info/RECORD").write_text("suite_a/__init__.py,,\nsuite_a/pyproject.toml,,\n")
+    assert enabled_apps((app,), group=GROUP).entries == (app,)

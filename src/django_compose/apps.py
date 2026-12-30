@@ -13,10 +13,17 @@ from django_compose.snapshot import Snapshot
 
 
 class ComposeConfig(AppConfig):
-    """Register management commands without importing build or source models."""
+    """Publish generated models and register commands without importing the compiler."""
 
     name = "django_compose"
     default = True
+
+    def import_models(self) -> None:
+        super().import_models()
+        from django_compose.models import publish_models
+
+        assert self.apps is not None
+        publish_models(self.apps)
 
     def ready(self) -> None:
         try:
@@ -46,6 +53,7 @@ class BuildComposeConfig(AppConfig):
         self.compose_mode = selected_mode
         from django_compose.build import ConcreteModels, emit
         from django_compose.declarations import ArtifactHook, resolve_integrations
+        from django_compose.models import publish_models
 
         snap = getattr(settings, "COMPOSE_SNAPSHOT", None)
         if not isinstance(snap, Snapshot):
@@ -65,6 +73,7 @@ class BuildComposeConfig(AppConfig):
             output_module=output_module,
         )
         try:
+            publish_models(self.apps)
             self.plan.render_artifacts(
                 ConcreteModels(self.plan.composition),
                 tuple(

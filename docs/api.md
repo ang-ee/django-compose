@@ -45,13 +45,19 @@ fields, managers and methods. Its class keywords express composition intent:
 | --- | --- | --- |
 | `concrete=True` | Generate a concrete model identity and table | [Own identity](models.md#give-a-model-its-own-identity) |
 | `extends="catalog.Item"` | Contribute fields and behavior to another model | [Extension](models.md#extend-that-model-in-another-app) |
+| `extends=BaseModel` | Contribute them to every model inheriting from an abstract base | [Shared base](models.md#extend-every-model-with-a-shared-base) |
 | `inherits="catalog.Item"` | Generate a multi-table child; concrete is implied | [Child model](models.md#create-a-child-with-its-own-table) |
 | `demands="catalog.Item"` | Require a concrete ancestor in descendants | [Ancestor requirement](models.md#demand-a-concrete-ancestor) |
 
 `concrete`, `extends` and `inherits` are mutually exclusive; only `demands`
-propagates through abstract bases. Use [Django's app registry and lazy relations](models.md#use-the-generated-model-and-lazy-relations)
+propagates through abstract bases. Use [Django's app registry and lazy relations](models.md#use-the-generated-model)
 to work with generated models. See [model contracts](SPEC.md#model-declarations)
 for ordering and collision rules.
+
+[`django_compose.inheritance`](../src/django_compose/inheritance.py) reads Django's
+[multi-table inheritance](models.md#find-a-models-children-and-parents):
+`concrete_children`, `concrete_family`, `nearest_ancestor` and `child_accessor` from
+model metadata, and `child_row` and `most_derived_row` from the database.
 
 ## Select apps and inspect packages
 
@@ -60,7 +66,7 @@ They do not install packages or read project settings.
 
 | API | Result / purpose |
 | --- | --- |
-| `enabled_apps(roots, *, group=None)` | Immutable `Closure` of dependency-ordered apps; without a group, follow only declared `AppConfig.requires_apps` dependencies |
+| `enabled_apps(roots, *, group=None)` | Immutable `Closure` of dependency-ordered apps; without a group, the roots alone |
 | `inspect_apps(roots, *, group=None, timeout=30.0)` | Detached JSON-compatible `AppSelection` from a fresh interpreter, safe to call from an already running application |
 | `installed_components(group)` | Read-only `InstalledComponents` index of installed native distribution metadata, without importing apps |
 | `index_components(distributions, *, group)` | The same index for supplied `importlib.metadata.Distribution` objects, including separately prepared source metadata |
@@ -75,6 +81,10 @@ and `providers`, retaining native metadata objects. Indexing does not activate a
 selection imports native app/config modules, which must be safe before Django setup.
 Installing a package or extra alone never enables an app.
 
+`sources.distribution_file(distribution, name, *, project=None)` returns the path of a
+[file a distribution ships](components.md#read-the-enabled-components-and-their-files),
+for normal and editable installs.
+
 See [package declarations and selection](components.md),
 [supplied metadata](components.md#inspect-package-metadata-without-importing-apps)
 and [selection contracts](SPEC.md#application-selection).
@@ -88,7 +98,7 @@ loading project settings. It is a **standalone command**, unavailable through
 
 | Declaration / API | Contribution | Guide |
 | --- | --- | --- |
-| `AppConfig.requires_apps` | App dependencies declared for composition | [Selection rules](components.md#dependency-and-configuration-rules) |
+| `pyproject.toml`: entry point, `dependencies` | The component's app and the components it needs | [Selection rules](components.md#dependency-and-configuration-rules) |
 | `autoconfig.py`: `SETTINGS`, `settings(namespace)` | Defaults and additive settings | [App settings](configuration.md#app-settings-contributions) |
 | `AppConfig.compose_provision(context)` | Prepare the database after migrations using `provision.ProvisionContext` and its `call()` helper | [Provisioning](provisioning.md) |
 | `COMPOSE_INTEGRATIONS` | Dotted classes implementing build protocols below | [Build integrations](extensions.md#supported-protocols) |
@@ -128,6 +138,8 @@ project startup normally delegates verification to `configure`.
 
 - `conf.apply_app_settings(namespace, closure)` applies the same app contributions
   to projects with [authored concrete models](configuration.md#app-settings-with-authored-models), without building output.
+- `conf.resolve_path(value, *, base=None)` returns a path setting as an absolute `Path`;
+  see [settings paths](configuration.md#resolve-settings-paths).
 - Native yamlconf loaders use `conf.expand_attribute_refs(attributes)` and
   `conf.fail_on_yamlconf_errors()` to preserve provenance and enforce native errors;
   `conf.setting_name(key)` projects a native setting key's root. Follow the

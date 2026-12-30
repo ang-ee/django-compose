@@ -138,7 +138,7 @@ The low-level `enabled_apps(roots, *, group=None)` helper returns an immutable
 `Closure` with ordered native `entries`, native root names, dependency-only
 `required` app names and a read-only `components` mapping from canonical
 distribution names to selected app names. It reads no settings.
-With no group it skips distribution discovery and follows only `requires_apps`;
+With no group it skips distribution discovery and selects only the roots;
 an explicitly empty or invalid group fails. `configure` uses this same helper.
 
 ## Inspect package metadata without importing apps
@@ -225,6 +225,40 @@ use stderr. Selection errors raise `ImproperlyConfigured` through the Python API
 and exit with status 1 through the CLI. Omitting all roots returns an empty
 selection. This standalone command is not available through `manage.py`.
 
+## Read the enabled components and their files
+
+Django already lists the enabled apps, and the closure says which are components.
+A project needs no discovery registry of its own:
+
+```python
+from django.apps import apps
+from django.conf import settings
+
+components = settings.COMPOSE_CLOSURE.components
+names = set(components.values())
+for config in apps.get_app_configs():
+    if config.name in names:
+        ...  # an enabled component, dependencies first
+```
+
+To read a file a component's package ships, whether or not the component is enabled,
+use its distribution. Nothing is imported:
+
+```python
+from django_compose.components import installed_components
+from django_compose.sources import distribution_file
+
+index = installed_components("example.shop.apps")
+distribution = index.distributions[index.providers["shop_catalog"]]
+path = distribution_file(distribution, "shop_catalog/resources/items.toml")
+```
+
+The name is the path relative to the installation. An editable install does not list its
+package files, so there the file is read from the project directory. If it sits elsewhere
+there, pass that path too, such as `project="src/shop_catalog/resources/items.toml"`.
+A missing file raises `ImproperlyConfigured`. A normal install that lacks the file fails
+even when its source has it.
+
 ## Dependency and configuration rules
 
 For a selected component, active installed `Requires-Dist` requirements are evaluated
@@ -235,25 +269,27 @@ extra do not activate merely because that extra's packages happen to be
 installed. Install all dependencies first: a missing active requirement is an
 error.
 
-A selected native config can additionally declare `requires_apps`. This is a
-django-compose contract containing native Django app strings, useful for app
-requirements independent of distribution metadata. For example, an app within
-your project can select auth and contenttypes:
+A distribution's requirements are the only place a component declares what it needs.
+Django apps outside the group, such as auth and contenttypes or a third-party app,
+are the project's to list in `INSTALLED_APPS`:
 
 ```python
-# reports/apps.py
-from django.apps import AppConfig
-
-
-class ReportsConfig(AppConfig):
-    name = "reports"
-    requires_apps = ("django.contrib.auth", "django.contrib.contenttypes")
+INSTALLED_APPS = [
+    "django.contrib.contenttypes",
+    "django.contrib.auth",
+    "shop_reviews.apps.ReviewsConfig",
+]
 ```
 
-These requirements are followed for selected configs even when the app has no
-entry point in the group. Such a **plain root** otherwise has no package-metadata
+Such a **plain root**, with no entry point in the group, has no package-metadata
 activation expansion. An unrelated installed component is never selected solely
 because it shares the group.
+
+With a group, a root whose own directory holds a `pyproject.toml` naming a package that
+is not installed is refused. It can be imported from source, but its requirements and
+entry point are unknown, so its settings would apply in the wrong order. Add the named
+package to the project's dependencies. A `pyproject.toml` further up, such as the
+project's own, is not considered.
 
 Explicit root config classes take precedence over dependency defaults. You can
 select a project-specific subclass of `CatalogConfig` as another root while the
@@ -261,8 +297,7 @@ reviews package depends on catalog; the root config wins. This still represents
 one app identity, not a second catalog app.
 
 Selection fails on competing providers for one app name, multiple group entry
-points in one distribution, mismatched entry-point keys, conflicting dependency
-configs, duplicate native labels, missing active installed requirements and app
-dependency cycles. No resolver guesses a provider from an import package name.
-See [the reference](SPEC.md#application-selection) for exact return types and
+points in one distribution, mismatched entry-point keys, duplicate native labels,
+missing active installed requirements and app dependency cycles. No resolver guesses
+a provider from an import package name. See [the reference](SPEC.md#application-selection) for exact return types and
 [historical import checks](migrations.md) before removing an installed package.

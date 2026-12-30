@@ -36,9 +36,8 @@ Review migrations before applying them to an existing database.
 In the shell:
 
 ```python
-from django.apps import apps
+from catalog.models import Item
 
-Item = apps.get_model("catalog", "Item")
 item = Item.objects.create(title="A book", rating=5)
 assert item.describe() == "A book"
 assert item.is_recommended()
@@ -61,15 +60,15 @@ output location before the final configuration call:
 # Extract from the complete settings.py; BASE_DIR is defined there.
 from django_compose.conf import configure
 
-INSTALLED_APPS = ["reviews"]
+INSTALLED_APPS = ["django.contrib.contenttypes", "django.contrib.auth", "reviews"]
 COMPOSE_COMPONENT_GROUP = "compose.example"
 COMPOSE_OUTPUT_DIR = BASE_DIR / "runtime"
 COMPOSE_OUTPUT_MODULE = "runtime"
 configure(globals())
 ```
 
-Installed package metadata makes `reviews` depend on `catalog`; catalog's app
-config also requires Django auth and contenttypes. Selection determines the
+Installed package metadata makes `reviews` depend on `catalog`; the project lists
+the Django auth and contenttypes apps itself. Selection determines the
 contributors. The generated Item inherits their abstract declarations, and
 Django constructs the concrete fields and methods.
 
@@ -83,10 +82,11 @@ examples/shop/
 └── shop.sqlite3               # local database
 ```
 
-Importing `catalog.models.Item` gives the abstract source. After Django setup,
-`apps.get_model("catalog", "Item")` gives the concrete model. Use lazy strings
-such as `models.ForeignKey("catalog.Item", on_delete=models.CASCADE)` in model
-relations. Source apps remain installed when the generated project runs.
+After Django setup, `from catalog.models import Item` gives the generated model
+rather than the abstract class written in the file. A `models.py` loads earlier, so
+use lazy strings there, such as
+`models.ForeignKey("catalog.Item", on_delete=models.CASCADE)`. See
+[using the generated model](models.md#use-the-generated-model). Source apps remain installed when the generated project runs.
 
 ## Make it your own
 

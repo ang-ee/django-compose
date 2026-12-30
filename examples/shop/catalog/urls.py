@@ -1,10 +1,10 @@
-from django.apps import apps
 from django.http import JsonResponse
 from django.urls import path
 
+from catalog.models import Item
+
 
 def items(request):
-    Item = apps.get_model("catalog", "Item")
     return JsonResponse({"items": list(Item.objects.values("title", "rating"))})
 
 

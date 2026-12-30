@@ -14,7 +14,7 @@ from django.apps.registry import Apps
 from django.core.exceptions import ImproperlyConfigured
 from django.db import models
 
-from django_compose.models import Composable
+from django_compose.models import Composable, declaration_of
 
 if TYPE_CHECKING:
     from django_compose.declarations import ModelDeclaration
@@ -31,20 +31,43 @@ def _fields(model: type[models.Model]) -> tuple[models.Field[Any, Any], ...]:
     return (*model._meta.local_fields, *model._meta.local_many_to_many, *model._meta.private_fields)
 
 
+def _subclasses_first(donors: Iterable[type[models.Model]]) -> tuple[type[models.Model], ...]:
+    """Keep the given order, but put a class after those built on it, as Python's bases require."""
+    remaining = list(donors)
+    ordered = []
+    while remaining:
+        selected = next(
+            donor
+            for donor in remaining
+            if not any(other is not donor and issubclass(other, donor) for other in remaining)
+        )
+        remaining.remove(selected)
+        ordered.append(selected)
+    return tuple(ordered)
+
+
+def _declaration(model: type[models.Model]) -> type[models.Model]:
+    return declaration_of(model) or model
+
+
 class ModelComposition:
-    """Validated native sources, donors, parent chains, and contributor provenance."""
+    """Validated native sources, donors, parent chains, and contributor provenance.
+
+    Results name declarations. Methods taking a source also accept its generated model,
+    which an imported name holds once models are published.
+    """
 
     def __init__(
         self,
         sources_by_label: dict[str, tuple[type[models.Model], ...]],
         extensions: dict[str, tuple[type[models.Model], ...]],
         model_owners: dict[type[models.Model], str] | None = None,
+        base_extensions: tuple[type[models.Model], ...] = (),
     ) -> None:
         self.sources_by_label = {
             label: tuple(sorted(sources, key=lambda item: item.__name__))
             for label, sources in sorted(sources_by_label.items())
         }
-        self.extensions = extensions
         self._owners = model_owners or {}
         self.models_by_label: dict[str, type[models.Model]] = {}
         for label, sources in self.sources_by_label.items():
@@ -62,8 +85,6 @@ class ModelComposition:
                 raise ImproperlyConfigured(
                     f"{', '.join(donor._meta.label for donor in donors)} extends unknown model {target!r}"
                 )
-            if any(donor not in self._owners for donor in donors):
-                raise ImproperlyConfigured("Django app ownership is required for extension donors")
         graph = {}
         for key, source in sorted(self.models_by_label.items()):
             parent_ref = vars(source).get("compose_inherits")
@@ -85,9 +106,13 @@ class ModelComposition:
         }
         self.ordered_models = tuple(self.models_by_label[key] for key in order)
         self.labels = tuple(self.sources_by_label)
+        self.extensions = extensions = self._extend_bases(extensions, base_extensions)
+        if any(donor not in self._owners for donors in extensions.values() for donor in donors):
+            raise ImproperlyConfigured("Django app ownership is required for extension donors")
         for model in (*self.ordered_models, *(donor for donors in extensions.values() for donor in donors)):
             module = sys.modules.get(model.__module__)
-            if module is None or getattr(module, model.__name__, None) is not model:
+            exported = getattr(module, model.__name__, None)
+            if exported is not model and declaration_of(exported) is not model:
                 raise ImproperlyConfigured(
                     f"Source model {model.__module__}.{model.__name__} is not importable"
                 )
@@ -104,12 +129,15 @@ class ModelComposition:
         configs = tuple(configs)
         sources: dict[str, list[type[models.Model]]] = {}
         donors: dict[str, list[type[models.Model]]] = {}
+        base_donors: list[type[models.Model]] = []
         owners: dict[type[models.Model], str] = {}
         for config in configs:
             if config.models_module is None:
                 continue
             seen = set()
-            for model in vars(config.models_module).values():
+            for value in vars(config.models_module).values():
+                # A published name holds the generated model; read its declaration.
+                model = declaration_of(value) or value
                 if (
                     not inspect.isclass(model)
                     or not issubclass(model, models.Model)
@@ -139,6 +167,8 @@ class ModelComposition:
                     raise ImproperlyConfigured(f"{model._meta.label}: expected app_label {config.label!r}")
                 if concrete:
                     sources.setdefault(config.label, []).append(model)
+                elif isinstance(target, type):
+                    base_donors.append(model)
                 else:
                     assert target is not None
                     donors.setdefault(target, []).append(model)
@@ -147,31 +177,62 @@ class ModelComposition:
             {key: tuple(value) for key, value in sources.items()},
             {key: tuple(value) for key, value in donors.items()},
             owners,
+            tuple(base_donors),
         )
+
+    def _extend_bases(
+        self,
+        extensions: dict[str, tuple[type[models.Model], ...]],
+        base_extensions: tuple[type[models.Model], ...],
+    ) -> dict[str, tuple[type[models.Model], ...]]:
+        """Add each extension of a base class to the models inheriting from it, ahead of the named ones.
+
+        A model whose declaration or concrete ancestor already has the extension inherits
+        it. Listing it again would put it before the class that supplies it, an order
+        Python cannot linearize.
+        """
+        combined = {}
+        supplied: dict[type[models.Model], frozenset[type]] = {}
+        for source in self.ordered_models:
+            parent = self._parents[source]
+            inherited = supplied[parent] if parent else frozenset()
+            added = (
+                donor
+                for donor in base_extensions
+                if donor not in inherited
+                and not issubclass(source, donor)
+                and issubclass(source, vars(donor)["compose_extends"])
+            )
+            key = source._meta.label_lower
+            donors = _subclasses_first((*added, *extensions.get(key, ())))
+            supplied[source] = inherited.union(*(item.__mro__ for item in (source, *donors)))
+            if donors:
+                combined[key] = donors
+        return combined
 
     def parent(self, source: type[models.Model]) -> type[models.Model] | None:
         """Return the immediate concrete parent, or None for a root identity."""
-        return self._parents[source]
+        return self._parents[_declaration(source)]
 
     def donors(self, source: type[models.Model]) -> tuple[type[models.Model], ...]:
-        """Return additive donors in native enabled-app and declaration order."""
+        """Return donors of a shared base, then of this model, each in enabled-app and declaration order."""
         return self.extensions.get(source._meta.label_lower, ())
 
     def contributed_fields(self, source: type[models.Model]) -> tuple[models.Field[Any, Any], ...]:
         """Return the native fields added by donors, excluding source-owned ancestry."""
-        return tuple(native for native, _ in self._contributions.get(source, ()))
+        return tuple(native for native, _ in self._contributions.get(_declaration(source), ()))
 
     def contributed_field_origins(self, source: type[models.Model]) -> tuple[tuple[str, str], ...]:
         """Return sorted (field name, declaring app name) pairs for owned additions."""
         return tuple(
             (native.name, self._owners[owner])
-            for native, owner in self._contributions.get(source, ())
+            for native, owner in self._contributions.get(_declaration(source), ())
             if owner is not None
         )
 
     def constraint_sources(self, source: type[models.Model]) -> tuple[tuple[type[models.Model], int], ...]:
         """Return one native declaration per constraint, preserving shared ancestry."""
-        return self._constraints[source]
+        return self._constraints[_declaration(source)]
 
     def validate_generated(
         self,
@@ -289,16 +350,20 @@ class ModelComposition:
                         existing = local_names.setdefault(local_name, native)
                         if existing.creation_counter != native.creation_counter:
                             raise ImproperlyConfigured(
-                                f"{source._meta.label} composes field attribute {local_name!r} twice"
+                                f"{source._meta.label} composes field attribute {local_name!r} twice, "
+                                f"from {existing.model._meta.label} and {native.model._meta.label}"
                             )
                     if native.concrete and native.column is not None:
                         existing = local_columns.setdefault(native.column, native)
                         if existing.creation_counter != native.creation_counter:
                             raise ImproperlyConfigured(
-                                f"{source._meta.label} composes database column {native.column!r} twice"
+                                f"{source._meta.label} composes database column {native.column!r} twice, "
+                                f"from {existing.model._meta.label} and {native.model._meta.label}"
                             )
                     previous = fields.get(native.name)
                     if previous is None:
+                        fields[native.name] = (native, contributor)
+                    elif contributor is not source and previous[1] and issubclass(previous[1], contributor):
                         fields[native.name] = (native, contributor)
                     elif previous[0] is not native:
                         fields[native.name] = (previous[0], source if contributor is source else None)

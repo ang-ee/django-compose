@@ -34,6 +34,22 @@ def setting_name(key: str) -> str:
     return key.split(":", 1)[0].split(".", 1)[0]
 
 
+def resolve_path(value: str | os.PathLike[str], *, base: str | os.PathLike[str] | None = None) -> Path:
+    """Return a path setting as an absolute ``Path``, whether or not it exists.
+
+    Expand a leading ``~``, anchor a relative path at ``base`` (itself resolved this way),
+    or at the working directory without one, then follow symlinks and remove ``..``. A
+    value that is not a path, or an empty one, raises ImproperlyConfigured.
+    """
+    if not isinstance(value, (str, os.PathLike)) or not os.fspath(value):
+        raise ImproperlyConfigured(f"Expected a file system path, got {value!r}")
+    try:
+        path = Path(value).expanduser()
+        return (path if base is None else resolve_path(base) / path).resolve()
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        raise ImproperlyConfigured(f"Cannot resolve path {value!r}: {error}") from error
+
+
 def _copy_settings(value: Any) -> Any:
     """Detach settings containers while retaining opaque native objects."""
     if isinstance(value, Mapping):

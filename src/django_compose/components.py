@@ -8,10 +8,12 @@ import math
 import os
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from graphlib import CycleError, TopologicalSorter
 from importlib import metadata
+from pathlib import Path
 from types import MappingProxyType
 from typing import TypedDict, cast
 
@@ -261,18 +263,44 @@ if not any(
     sys.meta_path.append(_InstalledComponentsFinder)
 
 
-def enabled_apps(roots: Iterable[str], *, group: str | None = None) -> Closure:
-    """Expand explicit roots using installed providers and selected requires_apps.
+def _require_installed(config: AppConfig, installed: InstalledComponents) -> None:
+    """Refuse an app whose directory is a source package no installed distribution provides."""
+    source = Path(config.path) / "pyproject.toml"
+    if not source.is_file():
+        return
+    try:
+        package = tomllib.loads(source.read_text(encoding="utf-8")).get("project", {}).get("name")
+    except (OSError, ValueError, AttributeError) as error:
+        raise ImproperlyConfigured(f"{config.name}: cannot read {source}: {error}") from error
+    if not isinstance(package, str) or canonicalize_name(package) in installed.distributions:
+        return
+    # A distribution of another name may ship the app together with its document.
+    if not any(
+        file.name == source.name and Path(str(distribution.locate_file(file))).resolve() == source.resolve()
+        for distribution in installed.distributions.values()
+        for file in distribution.files or ()
+    ):
+        raise ImproperlyConfigured(
+            f"{config.name} is enabled from source, but its package {package!r} is not installed. "
+            "Add it to the project's dependencies"
+        )
 
-    Settings are never read. Without a group, only native requires_apps edges
-    apply and distribution metadata is not inspected. Its entry-point keys are
+
+def enabled_apps(roots: Iterable[str], *, group: str | None = None) -> Closure:
+    """Expand explicit roots through the installed requirements of a component group.
+
+    Settings are never read. Without a group the roots are the whole selection
+    and distribution metadata is not inspected. A group's entry-point keys are
     native app names and values are native INSTALLED_APPS strings, never loaded
     entry-point objects. A component's active Requires-Dist edges (extra='') activate
-    only distributions in this group. Ordinary roots have no metadata expansion.
-    Installation alone never activates a component or an optional extra.
+    only distributions in this group. Ordinary roots have no metadata expansion:
+    a project lists the Django apps its components use among its own roots.
+    Installation alone never activates a component or an optional extra. A root whose
+    own directory is a source package that is not installed fails: its requirements and
+    group entry point are unknown.
 
-    Root configs are preselected and override dependency/default config choices.
-    Conflicting dependency configs, duplicate native labels and cycles fail.
+    Root configs are preselected and override the entry points' config choices.
+    Duplicate native labels and cycles fail.
     Each exact app/config string resolves to one native instance per call.
     """
     installed = installed_components(group) if group is not None else None
@@ -294,7 +322,8 @@ def enabled_apps(roots: Iterable[str], *, group: str | None = None) -> Closure:
     by_app = installed.providers if installed is not None else {}
     graph: dict[str, tuple[str, ...]] = {}
 
-    def component_entry(provider: str) -> str:
+    def component(provider: str) -> str:
+        """Select the provider's app, unless a root already chose its config; return its name."""
         assert installed is not None
         point = installed.entry_points[provider]
         config = resolve(point.value)
@@ -302,43 +331,30 @@ def enabled_apps(roots: Iterable[str], *, group: str | None = None) -> Closure:
             raise ImproperlyConfigured(
                 f"Entry point {point.name!r} from {provider!r} selects app {config.name!r}"
             )
-        return point.value
-
-    def choose(entry: str) -> str:
-        config = resolve(entry)
-        previous = selected.get(config.name)
-        if previous is None:
-            selected[config.name] = (entry, config)
-        elif config.name not in root_set and type(previous[1]) is not type(config):
-            raise ImproperlyConfigured(
-                f"Conflicting app configs for {config.name!r}: {previous[0]!r} and {entry!r}"
-            )
+        selected.setdefault(config.name, (point.value, config))
         return config.name
 
     def visit(name: str) -> None:
         if name in graph:
             return
         graph[name] = ()  # Record before recursion so graphlib can diagnose cycles.
-        config = selected[name][1]
-        required_apps = getattr(config, "requires_apps", ())
-        if isinstance(required_apps, str) or not isinstance(required_apps, Iterable):
-            raise ImproperlyConfigured(f"{name}.requires_apps must be an iterable of native app strings")
-        dependencies = list(required_apps)
         provider = by_app.get(name)
-        if provider is not None:
-            component_entry(provider)
-            assert installed is not None
-            for parsed in installed.active_requirements(provider):
-                dependency = canonicalize_name(parsed.name)
-                if dependency not in installed.distributions:
-                    raise ImproperlyConfigured(
-                        f"Component {name!r} requires missing installed distribution {parsed.name!r}"
-                    )
-                if dependency in installed.entry_points:
-                    dependencies.append(component_entry(dependency))
-        if any(not isinstance(entry, str) for entry in dependencies):
-            raise ImproperlyConfigured(f"{name}.requires_apps entries must be native app strings")
-        graph[name] = tuple(sorted({choose(entry) for entry in sorted(dependencies)}))
+        if provider is None:
+            if installed is not None:
+                _require_installed(selected[name][1], installed)
+            return
+        component(provider)
+        assert installed is not None
+        dependencies = set()
+        for parsed in installed.active_requirements(provider):
+            dependency = canonicalize_name(parsed.name)
+            if dependency not in installed.distributions:
+                raise ImproperlyConfigured(
+                    f"Component {name!r} requires missing installed distribution {parsed.name!r}"
+                )
+            if dependency in installed.entry_points:
+                dependencies.add(component(dependency))
+        graph[name] = tuple(sorted(dependencies))
         for dependency_name in graph[name]:
             visit(dependency_name)
 

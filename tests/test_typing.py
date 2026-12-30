@@ -239,7 +239,9 @@ context = CompositionContext("typing_settings")
 assert "DJANGO_COMPOSE_MODE" not in os.environ
 concrete = apps.get_model("modelapp", "Entity")
 assert concrete().winner() == "audit"
-from django_compose.models import Composable
+from django_compose.models import Composable, declaration_of
+assert Entity is concrete
+Entity, Child = declaration_of(Entity), declaration_of(Child)
 assert Entity.__bases__ == (Composable,)
 assert Audit.__bases__ == (Shared, GenericMethods)
 assert Extra.__bases__ == (Shared,)
@@ -726,3 +728,169 @@ def test_runtime_model_preserves_inherited_native_field_types(tmp_path):
     invalid = check(config, env, source)
     assert invalid.returncode == 1, invalid.stdout + invalid.stderr
     assert invalid.stdout.count("[assignment]") == 2, invalid.stdout + invalid.stderr
+
+
+def test_model_assigned_from_a_factory_keeps_its_authored_declaration(tmp_path):
+    config, env = host(tmp_path)
+    (tmp_path / "modelapp/anchors.py").write_text(
+        "from django.db import models\n"
+        "def anchor(name: str, module: str) -> type[models.Model]:\n"
+        "    meta = type('Meta', (), {'app_label': 'modelapp'})\n"
+        "    return type(name, (models.Model,), {'__module__': module, 'Meta': meta})\n"
+    )
+    declarations = tmp_path / "modelapp/models.py"
+    declarations.write_text(
+        "from django.db import models\n"
+        "from modelapp.anchors import anchor\n"
+        "Early = anchor('Early', __name__)\n"
+        "class Row(models.Model):\n    title = models.CharField(max_length=20)\n"
+        "Late = anchor('Late', __name__)\n"
+        "Annotated: type[models.Model] = anchor('Annotated', __name__)\n"
+        "class Last(models.Model):\n    pass\n"
+    )
+    consumer = tmp_path / "consumer.py"
+    consumer.write_text(
+        "from typing import assert_type\nfrom django.db import models\n"
+        "from modelapp.models import Annotated, Early, Late, Row\n"
+        "assert_type(Early, type[models.Model])\nassert_type(Late, type[models.Model])\n"
+        "assert_type(Annotated, type[models.Model])\nassert_type(Row().title, str)\n"
+    )
+    for _cache in ("cold", "warm"):
+        result = check(config, env, declarations, consumer)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_imported_declaration_is_a_concrete_class_to_consumers(tmp_path):
+    config, env = host(tmp_path)
+    meta = "    class Meta:\n        abstract = True\n"
+    (tmp_path / "modelapp/donors.py").write_text("")
+    (tmp_path / "modelapp/models.py").write_text(
+        "from django.db import models\nfrom django_compose.models import Composable\n"
+        f"class Helper(models.Model):\n{meta}"
+        f"class Item(Composable, concrete=True):\n    title = models.CharField(max_length=20)\n{meta}"
+        "class Rating(Composable, extends='modelapp.Item'):\n"
+        f"    rating = models.IntegerField(default=1)\n{meta}"
+        f"class Digital(Composable, inherits='modelapp.Item'):\n    url = models.TextField()\n{meta}"
+    )
+    consumer = tmp_path / "consumer.py"
+    consumer.write_text(
+        "from typing import assert_type\n"
+        "from django_compose.inheritance import child_row, concrete_children, most_derived_row\n"
+        "from modelapp.models import Digital, Helper, Item\n"
+        "item = Item(title='a', rating=2)\nassert_type(item.rating, int)\n"
+        "Digital(title='a', url='b')\n"
+        "assert_type(child_row(item, Digital), Digital | None)\n"
+        "assert_type(most_derived_row(item), Item)\n"
+        "assert_type(concrete_children(Item), tuple[type[Item], ...])\n"
+        "try:\n    pass\nexcept Item.DoesNotExist:\n    pass\n"
+        "Helper()  # type: ignore[abstract]\n"
+    )
+    config.write_text(config.read_text().replace("[mypy]\n", "[mypy]\nwarn_unused_ignores = True\n", 1))
+    for _cache in ("cold", "warm"):
+        result = check(config, env, consumer)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("place", ["before", "after", "other app"])
+def test_extension_of_a_base_class_types_every_model_it_reaches(tmp_path, place):
+    config, env = host(tmp_path)
+    meta = "    class Meta:\n        abstract = True\n"
+    imports = "from typing import Self\nfrom django.db import models\n"
+    imports += "from django_compose.models import Composable\n"
+    donor = (
+        "class Guard(Base, extends=Base):\n    owner = models.CharField(max_length=30)\n"
+        "    def allowed(self) -> bool:\n        return self.base_label() == self.owner\n"
+        f"    def itself(self) -> Self:\n        return self\n{meta}"
+    )
+    sources = (
+        f"class Note(Base, concrete=True):\n    title = models.CharField(max_length=20)\n{meta}"
+        f"class Page(Composable, inherits='modelapp.Note'):\n    number = models.IntegerField()\n{meta}"
+        f"class Task(Base, concrete=True):\n    done = models.BooleanField()\n{meta}"
+        f"class Plain(Composable, concrete=True):\n    size = models.IntegerField()\n{meta}"
+    )
+    (tmp_path / "modelapp/donors.py").write_text("")
+    (tmp_path / "modelapp/models.py").write_text(
+        imports
+        + f"class Base(Composable):\n    def base_label(self) -> str:\n        return 'base'\n{meta}"
+        + {"before": donor + sources, "after": sources + donor, "other app": sources}[place]
+    )
+    if place == "other app":
+        (tmp_path / "guards").mkdir()
+        (tmp_path / "guards/__init__.py").write_text("")
+        (tmp_path / "guards/models.py").write_text(imports + "from modelapp.models import Base\n" + donor)
+        authored = tmp_path / "authored.py"
+        authored.write_text(authored.read_text().replace("['modelapp']", "['modelapp', 'guards']"))
+    consumer = tmp_path / "consumer.py"
+    consumer.write_text(
+        "from typing import assert_type\nfrom modelapp.models import Note, Page, Plain, Task\n"
+        "def use(note: Note, page: Page, task: Task, plain: Plain) -> None:\n"
+        "    assert_type(note.owner, str)\n    assert_type(task.owner, str)\n"
+        "    assert_type(page.owner, str)\n    assert_type(note.allowed(), bool)\n"
+        "    assert_type(note.itself(), Note)\n    assert_type(task.itself(), Task)\n"
+        "    assert_type(page.itself(), Page)\n    assert_type(note.itself().title, str)\n"
+        "    assert_type(Task.objects.get(owner='me').done, bool)\n"
+        "    plain.owner  # type: ignore[attr-defined]\n"
+        "    task.title  # type: ignore[attr-defined]\n"
+    )
+    config.write_text(config.read_text().replace("[mypy]\n", "[mypy]\nwarn_unused_ignores = True\n", 1))
+    for _cache in ("cold", "warm"):
+        result = check(config, env, consumer)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_base_extension_keeps_its_authored_bases_and_reaches_only_followed_models(tmp_path):
+    config, env = host(tmp_path)
+    meta = "    class Meta:\n        abstract = True\n"
+    imports = "from django.db import models\nfrom django_compose.models import Composable\n"
+    (tmp_path / "modelapp/donors.py").write_text("")
+    (tmp_path / "modelapp/models.py").write_text(
+        f"{imports}class Stamp(Composable):\n    stamp = models.IntegerField()\n{meta}"
+        f"class Base(Composable):\n{meta}"
+        f"class Tag(Composable, concrete=True):\n    name = models.TextField()\n{meta}"
+        # Base before Stamp here, while the extension has Stamp alone.
+        f"class Note(Base, Stamp, concrete=True):\n    title = models.TextField()\n{meta}"
+        "class Link(Composable, concrete=True):\n"
+        f"    note = models.ForeignKey('modelapp.Note', on_delete=models.CASCADE)\n{meta}"
+    )
+    for app, source in {
+        "unseen": f"class Hidden(Base, concrete=True):\n{meta}",
+        "guards": "from modelapp.models import Stamp, Tag\n"
+        "class Guard(Stamp, extends=Base):\n"
+        "    tag = models.ForeignKey(Tag, on_delete=models.CASCADE, related_name='+')\n"
+        f"    def tagged(self) -> int:\n        return self.tag_id + self.stamp\n{meta}",
+    }.items():
+        (tmp_path / app).mkdir()
+        (tmp_path / app / "__init__.py").write_text("")
+        (tmp_path / app / "models.py").write_text(f"{imports}from modelapp.models import Base\n{source}")
+    authored = tmp_path / "authored.py"
+    apps = "['modelapp', 'unseen', 'guards']"
+    authored.write_text(authored.read_text().replace("['modelapp']", apps))
+    config.write_text(config.read_text() + "[mypy-unseen.*]\nfollow_imports = skip\n")
+    consumer = tmp_path / "consumer.py"
+    consumer.write_text(
+        "from typing import assert_type\nfrom modelapp.models import Link, Note\n"
+        "def use(link: Link) -> None:\n    note: Note = link.note\n"
+        "    assert_type(link.note.title, str)\n    assert_type(link.note.tagged(), int)\n"
+        "    assert_type(note.tag_id, int)\n"
+    )
+    for _cache in ("cold", "warm"):
+        result = check(config, env, consumer, tmp_path / "guards/models.py")
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_base_extension_may_demand_an_ancestor(tmp_path):
+    config, env = host(tmp_path)
+    meta = "    class Meta:\n        abstract = True\n"
+    (tmp_path / "modelapp/donors.py").write_text("")
+    models_file = tmp_path / "modelapp/models.py"
+    models_file.write_text(
+        "from django.db import models\nfrom django_compose.models import Composable\n"
+        f"class Paged(Composable):\n{meta}"
+        f"class Note(Composable, concrete=True):\n    title = models.TextField()\n{meta}"
+        f"class Page(Paged, inherits='modelapp.Note'):\n{meta}"
+        "class Guard(Composable, extends=Paged, demands='modelapp.Note'):\n"
+        f"    def heading(self) -> str:\n        return self.title.upper()\n{meta}"
+        "def use(page: Page) -> str:\n    return page.heading()\n"
+    )
+    result = check(config, env, models_file)
+    assert result.returncode == 0, result.stdout + result.stderr

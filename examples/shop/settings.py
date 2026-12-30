@@ -12,7 +12,7 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 COMPOSE_OUTPUT_DIR = BASE_DIR / "runtime"
 COMPOSE_OUTPUT_MODULE = "runtime"
 
-INSTALLED_APPS = ["reviews"]
+INSTALLED_APPS = ["django.contrib.contenttypes", "django.contrib.auth", "reviews"]
 COMPOSE_COMPONENT_GROUP = "compose.example"
 COMPOSE_ENV_PREFIXES = ("CATALOG_",)
 COMPOSE_INTEGRATIONS = ("catalog.integrations.ModelSchema", "catalog.integrations.ReadySchema")

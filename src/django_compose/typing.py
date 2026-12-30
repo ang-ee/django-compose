@@ -12,22 +12,26 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from django.core.exceptions import FieldDoesNotExist
 from django.db import models
+from django.db.models.fields.related import RelatedField
+from django.db.models.fields.reverse_related import ForeignObjectRel
 from mypy.checkmember import analyze_member_access
 from mypy.expandtype import expand_type, expand_type_by_instance
 from mypy.maptype import map_instance_to_supertype
 from mypy.mro import calculate_mro
 from mypy.nodes import (
     MDEF,
+    AssignmentStmt,
     CallExpr,
     ClassDef,
     Decorator,
     FuncDef,
     MemberExpr,
     MypyFile,
+    NameExpr,
     OverloadedFuncDef,
     PlaceholderNode,
     SymbolTable,
@@ -94,7 +98,8 @@ class CompositionContext(DjangoContext):
         self.static_names: dict[type[models.Model], str] = {}
         self.parents: dict[str, str] = {}
         self.required_ancestors: dict[type[models.Model], type[models.Model]] = {}
-        self.fields: dict[str, tuple[str, tuple[str, ...]]] = {}
+        self.fields: dict[str, dict[str, tuple[str, ...]]] = {}
+        self.shared_donors: set[str] = set()
         self.members: dict[str, dict[str, _Member]] = {}
         self.dependencies: dict[str, set[str]] = {}
 
@@ -114,13 +119,15 @@ class CompositionContext(DjangoContext):
             donors = composition.donors(source)
             for donor in donors:
                 donor_name = helpers.get_class_fullname(donor)
-                self.composed[donor_name] = concrete
-                self.parents[donor_name] = name
-                self.fields[donor_name] = (
-                    name,
-                    tuple(
-                        field.name for field in composition.contributed_fields(source) if field.model is donor
-                    ),
+                if isinstance(vars(donor)["compose_extends"], type):
+                    # It serves many models, so it stays the ordinary abstract class it is.
+                    self.shared_donors.add(donor_name)
+                    self.dependencies.setdefault(donor.__module__, set()).add(source.__module__)
+                else:
+                    self.composed[donor_name] = concrete
+                    self.parents[donor_name] = name
+                self.fields.setdefault(donor_name, {})[name] = tuple(
+                    field.name for field in composition.contributed_fields(source) if field.model is donor
                 )
             selected: dict[str, _Member] = {}
             self.members[name] = selected
@@ -146,6 +153,13 @@ class CompositionContext(DjangoContext):
 
     def get_model_class_by_fullname(self, fullname: str) -> type[models.Model] | None:
         return self.composed.get(fullname) or super().get_model_class_by_fullname(fullname)
+
+    def get_field_related_model_cls(
+        self, field: RelatedField[Any, Any] | ForeignObjectRel
+    ) -> type[models.Model]:
+        """Resolve a relation given a declaration class to the model generated from it."""
+        related = super().get_field_related_model_cls(field)
+        return self.composed.get(helpers.get_class_fullname(related), related)
 
     def is_fallback_manager(self, manager: models.Manager[models.Model]) -> bool:
         """Native implicit managers may inherit a checked parent contract."""
@@ -365,6 +379,12 @@ class CompositionPlugin(NewSemanalDjangoPlugin):
                 return
             ctx.api.add_plugin_dependency(make_trigger(parent_name))
         native(ctx)
+        if ctx.cls.fullname in self.django_context.members:
+            # The name imports the concrete generated model, so it can be instantiated.
+            for name in ("DoesNotExist", "NotUpdated", "MultipleObjectsReturned"):
+                symbol = ctx.cls.info.names.get(name)
+                if symbol is not None and symbol.plugin_generated and isinstance(symbol.node, Var):
+                    symbol.node.is_abstract_var = False
         runtime = self.django_context.get_model_class_by_fullname(ctx.cls.fullname)
         modules = {ctx.cls.info.module_name}
         if runtime is not None:
@@ -373,11 +393,21 @@ class CompositionPlugin(NewSemanalDjangoPlugin):
             for _name, model in sorted(self.django_context.model_modules.get(module_name, {}).items()):
                 if model not in self.django_context.static_names:
                     self.project_model(ctx, model)
-        contribution = self.django_context.fields.get(ctx.cls.fullname)
-        if contribution:
-            target_name, fields = contribution
+        for target_name, fields in self.django_context.fields.get(ctx.cls.fullname, {}).items():
             target = self.lookup_fully_qualified(target_name)
-            assert target is not None and isinstance(target.node, TypeInfo)
+            if target is None or not isinstance(target.node, TypeInfo) or not target.node.mro:
+                module_name = target_name.rpartition(".")[0]
+                if (
+                    ctx.cls.fullname in self.django_context.shared_donors
+                    and module_name not in helpers.get_semanal_api(ctx).modules
+                ):
+                    # The author never named this model, and mypy was told not to follow it.
+                    continue
+                if ctx.api.final_iteration:
+                    ctx.api.fail(f"Unresolved composition target {target_name}", ctx.cls)
+                else:
+                    ctx.api.defer()
+                continue
             for name in fields:
                 symbol = ctx.cls.info.get(name)
                 if symbol is None:
@@ -443,7 +473,14 @@ class CompositionPlugin(NewSemanalDjangoPlugin):
             if module is None:
                 raise helpers.IncompleteDefnException(model.__module__)
             if info is None and any(
-                isinstance(declaration, ClassDef) and declaration.name == model.__name__
+                (isinstance(declaration, ClassDef) and declaration.name == model.__name__)
+                or (
+                    isinstance(declaration, AssignmentStmt)
+                    and any(
+                        isinstance(target, NameExpr) and target.name == model.__name__
+                        for target in declaration.lvalues
+                    )
+                )
                 for declaration in module.defs
             ):
                 return None

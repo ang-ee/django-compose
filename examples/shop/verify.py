@@ -10,6 +10,7 @@ import django
 
 django.setup()
 
+from catalog.models import Item
 from catalog.schema import schema
 from django.apps import apps
 from django.conf import settings
@@ -18,7 +19,7 @@ from django.test import Client
 from django_compose.components import installed_components
 from django_compose.serving import artifact_path, receipt_lease, verified_receipt
 
-Item = apps.get_model("catalog", "Item")
+assert Item is apps.get_model("catalog", "Item")
 assert not Item._meta.abstract
 assert Item.schema_name == "Item"
 assert str(settings.CATALOG_PAGE_SIZE) == os.environ.get("CATALOG_PAGE_SIZE", "20")
