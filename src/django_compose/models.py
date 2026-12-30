@@ -82,9 +82,14 @@ def _shared_base(identity: str, value: type) -> type[models.Model]:
             f"{identity}: extends requires an 'app_label.Model' reference or an abstract model class"
         )
     if not value._meta.abstract or vars(value).get("compose_concrete"):
+        composed = declaration_of(value) or vars(value).get("compose_concrete")
         raise ImproperlyConfigured(
             f"{identity}: extends takes a class only for an abstract base; "
-            f"to extend this model, use extends={value._meta.label!r}"
+            + (
+                f"to extend this model, use extends={value._meta.label!r}"
+                if composed
+                else f"{value._meta.label} is not a composed model, so it cannot be extended"
+            )
         )
     return value
 

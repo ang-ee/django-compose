@@ -798,7 +798,7 @@ def test_extension_of_a_base_class_types_every_model_it_reaches(tmp_path, place)
     imports = "from typing import Self\nfrom django.db import models\n"
     imports += "from django_compose.models import Composable\n"
     donor = (
-        "class Guard(Composable, extends=Base):\n    owner = models.CharField(max_length=30)\n"
+        "class Guard(Base, extends=Base):\n    owner = models.CharField(max_length=30)\n"
         "    def allowed(self) -> bool:\n        return self.base_label() == self.owner\n"
         f"    def itself(self) -> Self:\n        return self\n{meta}"
     )
@@ -836,3 +836,61 @@ def test_extension_of_a_base_class_types_every_model_it_reaches(tmp_path, place)
     for _cache in ("cold", "warm"):
         result = check(config, env, consumer)
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_base_extension_keeps_its_authored_bases_and_reaches_only_followed_models(tmp_path):
+    config, env = host(tmp_path)
+    meta = "    class Meta:\n        abstract = True\n"
+    imports = "from django.db import models\nfrom django_compose.models import Composable\n"
+    (tmp_path / "modelapp/donors.py").write_text("")
+    (tmp_path / "modelapp/models.py").write_text(
+        f"{imports}class Stamp(Composable):\n    stamp = models.IntegerField()\n{meta}"
+        f"class Base(Composable):\n{meta}"
+        f"class Tag(Composable, concrete=True):\n    name = models.TextField()\n{meta}"
+        # Base before Stamp here, while the extension has Stamp alone.
+        f"class Note(Base, Stamp, concrete=True):\n    title = models.TextField()\n{meta}"
+        "class Link(Composable, concrete=True):\n"
+        f"    note = models.ForeignKey('modelapp.Note', on_delete=models.CASCADE)\n{meta}"
+    )
+    for app, source in {
+        "unseen": f"class Hidden(Base, concrete=True):\n{meta}",
+        "guards": "from modelapp.models import Stamp, Tag\n"
+        "class Guard(Stamp, extends=Base):\n"
+        "    tag = models.ForeignKey(Tag, on_delete=models.CASCADE, related_name='+')\n"
+        f"    def tagged(self) -> int:\n        return self.tag_id + self.stamp\n{meta}",
+    }.items():
+        (tmp_path / app).mkdir()
+        (tmp_path / app / "__init__.py").write_text("")
+        (tmp_path / app / "models.py").write_text(f"{imports}from modelapp.models import Base\n{source}")
+    authored = tmp_path / "authored.py"
+    apps = "['modelapp', 'unseen', 'guards']"
+    authored.write_text(authored.read_text().replace("['modelapp']", apps))
+    config.write_text(config.read_text() + "[mypy-unseen.*]\nfollow_imports = skip\n")
+    consumer = tmp_path / "consumer.py"
+    consumer.write_text(
+        "from typing import assert_type\nfrom modelapp.models import Link, Note\n"
+        "def use(link: Link) -> None:\n    note: Note = link.note\n"
+        "    assert_type(link.note.title, str)\n    assert_type(link.note.tagged(), int)\n"
+        "    assert_type(note.tag_id, int)\n"
+    )
+    for _cache in ("cold", "warm"):
+        result = check(config, env, consumer, tmp_path / "guards/models.py")
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_base_extension_may_demand_an_ancestor(tmp_path):
+    config, env = host(tmp_path)
+    meta = "    class Meta:\n        abstract = True\n"
+    (tmp_path / "modelapp/donors.py").write_text("")
+    models_file = tmp_path / "modelapp/models.py"
+    models_file.write_text(
+        "from django.db import models\nfrom django_compose.models import Composable\n"
+        f"class Paged(Composable):\n{meta}"
+        f"class Note(Composable, concrete=True):\n    title = models.TextField()\n{meta}"
+        f"class Page(Paged, inherits='modelapp.Note'):\n{meta}"
+        "class Guard(Composable, extends=Paged, demands='modelapp.Note'):\n"
+        f"    def heading(self) -> str:\n        return self.title.upper()\n{meta}"
+        "def use(page: Page) -> str:\n    return page.heading()\n"
+    )
+    result = check(config, env, models_file)
+    assert result.returncode == 0, result.stdout + result.stderr

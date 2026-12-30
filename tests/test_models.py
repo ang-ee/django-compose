@@ -986,9 +986,15 @@ assert not hasattr(Note, "owner") and Note.compose_contributed_field_origins == 
     )
 
 
-@pytest.mark.parametrize("declared", ["Composable, concrete=True", "models.Model"])
-def test_extending_a_model_by_its_class_names_the_reference_to_use(tmp_path, declared):
-    abstract = "True" if "Composable" in declared else "False"
+@pytest.mark.parametrize(
+    "declared,message",
+    [
+        ("Composable, concrete=True", "to extend this model, use extends='coreapp.Item'"),
+        ("models.Model", "coreapp.Item is not a composed model, so it cannot be extended"),
+    ],
+)
+def test_extending_a_model_by_its_class_says_what_to_do(tmp_path, declared, message):
+    abstract = "Composable" in declared
     result = run_host(
         tmp_path,
         {
@@ -1004,7 +1010,57 @@ class Extra(Composable, extends=Item):
         "",
         success=False,
     )
-    assert "to extend this model, use extends='coreapp.Item'" in result.stderr
+    assert message in result.stderr
+
+
+@pytest.mark.parametrize("guard_base", ["Base", "Composable"])
+@pytest.mark.parametrize(
+    "declarations,expected",
+    [
+        ("class Policy(Guard, Base, concrete=True)", {"policy": []}),
+        ("class NoteGuard(Guard, extends='notes.Note')", {"note": ["NoteGuard", "Guard"]}),
+        ("class Strict(Guard, extends=Base)", {"note": ["Strict", "Guard"]}),
+        (
+            "class Policy(Guard, concrete=True)|class Child(Base, inherits='notes.Policy')",
+            {"policy": [], "child": []},
+        ),
+        (
+            "class Policy(Composable, concrete=True)|class PolicyGuard(Guard, extends='notes.Policy')"
+            "|class Child(Base, inherits='notes.Policy')",
+            {"policy": ["PolicyGuard"], "child": []},
+        ),
+    ],
+)
+def test_base_extension_that_another_class_builds_on_is_ordered_or_left_out(
+    tmp_path, guard_base, declarations, expected
+):
+    meta = "    class Meta:\n        abstract = True\n"
+    source = f"""
+class Base(Composable):
+{meta}
+class Note(Base, concrete=True):
+{meta}
+class Guard({guard_base}, extends=Base):
+    owner = models.CharField(max_length=30)
+    class Meta:
+        abstract = True
+        constraints = [models.CheckConstraint(condition=~models.Q(owner=""), name="%(class)s_owned")]
+""" + "".join(f"{declaration}:\n{meta}" for declaration in declarations.split("|"))
+    run_host(
+        tmp_path,
+        {"notes": source},
+        f"""
+composition = ModelComposition.discover(apps.get_app_configs())
+emit_models(composition)
+for name, donors in {expected!r}.items():
+    source = composition.models_by_label["notes." + name]
+    assert [donor.__name__ for donor in composition.donors(source)] == donors
+    assert apps.get_model("notes", name)._meta.get_field("owner")
+Note = apps.get_model("notes.Note")
+assert Note.compose_contributed_field_origins == (("owner", "notes"),)
+assert [constraint.name for constraint in Note._meta.constraints] == ["note_owned"]
+""",
+    )
 
 
 def test_field_collision_from_a_base_extension_names_the_model(tmp_path):
@@ -1024,4 +1080,4 @@ class Titled(Composable, extends=Base):
         "ModelComposition.discover(apps.get_app_configs())",
         success=False,
     )
-    assert "notes.Note composes field attribute 'title' twice" in result.stderr
+    assert "composes field attribute 'title' twice, from extraapp.Titled and notes.Note" in result.stderr

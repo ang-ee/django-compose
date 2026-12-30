@@ -12,10 +12,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from django.core.exceptions import FieldDoesNotExist
 from django.db import models
+from django.db.models.fields.related import RelatedField
+from django.db.models.fields.reverse_related import ForeignObjectRel
 from mypy.checkmember import analyze_member_access
 from mypy.expandtype import expand_type, expand_type_by_instance
 from mypy.maptype import map_instance_to_supertype
@@ -97,6 +99,7 @@ class CompositionContext(DjangoContext):
         self.parents: dict[str, str] = {}
         self.required_ancestors: dict[type[models.Model], type[models.Model]] = {}
         self.fields: dict[str, dict[str, tuple[str, ...]]] = {}
+        self.shared_donors: set[str] = set()
         self.members: dict[str, dict[str, _Member]] = {}
         self.dependencies: dict[str, set[str]] = {}
 
@@ -116,10 +119,9 @@ class CompositionContext(DjangoContext):
             donors = composition.donors(source)
             for donor in donors:
                 donor_name = helpers.get_class_fullname(donor)
-                target = vars(donor)["compose_extends"]
-                if isinstance(target, type):
-                    # It serves many models, so it stays abstract and knows only their shared base.
-                    self.parents[donor_name] = helpers.get_class_fullname(target)
+                if isinstance(vars(donor)["compose_extends"], type):
+                    # It serves many models, so it stays the ordinary abstract class it is.
+                    self.shared_donors.add(donor_name)
                     self.dependencies.setdefault(donor.__module__, set()).add(source.__module__)
                 else:
                     self.composed[donor_name] = concrete
@@ -151,6 +153,13 @@ class CompositionContext(DjangoContext):
 
     def get_model_class_by_fullname(self, fullname: str) -> type[models.Model] | None:
         return self.composed.get(fullname) or super().get_model_class_by_fullname(fullname)
+
+    def get_field_related_model_cls(
+        self, field: RelatedField[Any, Any] | ForeignObjectRel
+    ) -> type[models.Model]:
+        """Resolve a relation given a declaration class to the model generated from it."""
+        related = super().get_field_related_model_cls(field)
+        return self.composed.get(helpers.get_class_fullname(related), related)
 
     def is_fallback_manager(self, manager: models.Manager[models.Model]) -> bool:
         """Native implicit managers may inherit a checked parent contract."""
@@ -387,6 +396,13 @@ class CompositionPlugin(NewSemanalDjangoPlugin):
         for target_name, fields in self.django_context.fields.get(ctx.cls.fullname, {}).items():
             target = self.lookup_fully_qualified(target_name)
             if target is None or not isinstance(target.node, TypeInfo) or not target.node.mro:
+                module_name = target_name.rpartition(".")[0]
+                if (
+                    ctx.cls.fullname in self.django_context.shared_donors
+                    and module_name not in helpers.get_semanal_api(ctx).modules
+                ):
+                    # The author never named this model, and mypy was told not to follow it.
+                    continue
                 if ctx.api.final_iteration:
                     ctx.api.fail(f"Unresolved composition target {target_name}", ctx.cls)
                 else:

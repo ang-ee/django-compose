@@ -81,7 +81,15 @@ class Owned(Composable, extends=BaseModel):
 ```
 
 - An extension of a base comes before the extensions that name the model, and both come
-  before the model's own declaration. Its `save()` therefore runs first.
+  before the model's own declaration. Its `save()` therefore runs first. An extension
+  built on another one comes before it, wherever either is declared.
+- A model whose own declaration already subclasses the extension keeps it in that place.
+- Subclass `Composable` unless the extension uses what the base defines. If it does,
+  subclass the base, `class Owned(BaseModel, extends=BaseModel)`, so that type checkers
+  know those members. The extension then carries the base's fields too, so a model that
+  redefines one is refused, and a model that removes one with `name = None` gets it back.
+- A manager on the extension becomes the default manager of each model reached, before the
+  model's own `objects`, unless the model sets `Meta.default_manager_name`.
 - A child declared with `inherits` does not get the extension again when its concrete
   parent, or a parent further up, already has it. It inherits it from that parent, so a
   method the child's own declaration or its own extensions define runs **before** the
@@ -91,8 +99,8 @@ class Owned(Composable, extends=BaseModel):
   `%(app_label)s` and `%(class)s` in constraint names and in a relation's `related_name`.
 - A base that no selected model inherits from is accepted and adds nothing. Without the
   app declaring the extension, nothing of it remains in the generated models.
-- `extends=Composable` reaches every composed model. A class that is itself a model is
-  refused: name it, as in `extends="catalog.Item"`.
+- `extends=Composable` reaches every composed model. The class of one composed model is
+  refused: name that model, as in `extends="catalog.Item"`.
 
 ## Create a child with its own table
 

@@ -71,11 +71,12 @@ extension markers do not become declarations. A concrete class with its own
 composition markers is rejected.
 
 An extension of a class applies to each source model whose declaration is a subclass of
-it, except where a concrete ancestor already has that extension. A class no source model
-inherits from is valid and contributes nothing.
+it, except where the declaration or a concrete ancestor already has that extension. A
+class no source model inherits from is valid and contributes nothing.
 
 Generated bases are the extensions of a class, then those naming the model, each in
-selected app/declaration order, the source model, then its concrete parent. Django clones fields and resolves the
+selected app/declaration order, the source model, then its concrete parent. An extension
+that subclasses another one precedes it. Django clones fields and resolves the
 native method-resolution order. Shared abstract ancestry contributes once. The
 first extension manager overrides a source manager; distinct extensions
 claiming one manager name fail. Field-name, attname, same-table database-column,
@@ -840,6 +841,8 @@ composed fields, relations, managers, methods, properties, generics and ancestor
 demands, while retaining native diagnostics. Effective member access follows the
 generated class's native MRO, including an extension overriding an existing source
 member; authored bodies and override checks retain their original signatures.
+An extension naming a model is typed as that model in its own body. An extension of a
+class has only the members it inherits, and is not checked against each model's overrides.
 The [typing guide](dependencies.md#advanced-typing) documents the remaining
 read-only-to-writable property limitation. It tracks source dependencies for
 cold, warm and incremental analysis. Its extra pins the supported published

@@ -31,6 +31,21 @@ def _fields(model: type[models.Model]) -> tuple[models.Field[Any, Any], ...]:
     return (*model._meta.local_fields, *model._meta.local_many_to_many, *model._meta.private_fields)
 
 
+def _subclasses_first(donors: Iterable[type[models.Model]]) -> tuple[type[models.Model], ...]:
+    """Keep the given order, but put a class after those built on it, as Python's bases require."""
+    remaining = list(donors)
+    ordered = []
+    while remaining:
+        selected = next(
+            donor
+            for donor in remaining
+            if not any(other is not donor and issubclass(other, donor) for other in remaining)
+        )
+        remaining.remove(selected)
+        ordered.append(selected)
+    return tuple(ordered)
+
+
 def _declaration(model: type[models.Model]) -> type[models.Model]:
     return declaration_of(model) or model
 
@@ -172,23 +187,27 @@ class ModelComposition:
     ) -> dict[str, tuple[type[models.Model], ...]]:
         """Add each extension of a base class to the models inheriting from it, ahead of the named ones.
 
-        A child of a model that has the extension inherits it. Listing it again would
-        put it before the parent that supplies it, an order Python cannot linearize.
+        A model whose declaration or concrete ancestor already has the extension inherits
+        it. Listing it again would put it before the class that supplies it, an order
+        Python cannot linearize.
         """
-        combined = dict(extensions)
-        supplied: dict[type[models.Model], frozenset[type[models.Model]]] = {}
+        combined = {}
+        supplied: dict[type[models.Model], frozenset[type]] = {}
         for source in self.ordered_models:
             parent = self._parents[source]
             inherited = supplied[parent] if parent else frozenset()
-            added = tuple(
+            added = (
                 donor
                 for donor in base_extensions
-                if donor not in inherited and issubclass(source, vars(donor)["compose_extends"])
+                if donor not in inherited
+                and not issubclass(source, donor)
+                and issubclass(source, vars(donor)["compose_extends"])
             )
-            supplied[source] = inherited.union(added)
-            if added:
-                key = source._meta.label_lower
-                combined[key] = (*added, *extensions.get(key, ()))
+            key = source._meta.label_lower
+            donors = _subclasses_first((*added, *extensions.get(key, ())))
+            supplied[source] = inherited.union(*(item.__mro__ for item in (source, *donors)))
+            if donors:
+                combined[key] = donors
         return combined
 
     def parent(self, source: type[models.Model]) -> type[models.Model] | None:
@@ -331,16 +350,20 @@ class ModelComposition:
                         existing = local_names.setdefault(local_name, native)
                         if existing.creation_counter != native.creation_counter:
                             raise ImproperlyConfigured(
-                                f"{source._meta.label} composes field attribute {local_name!r} twice"
+                                f"{source._meta.label} composes field attribute {local_name!r} twice, "
+                                f"from {existing.model._meta.label} and {native.model._meta.label}"
                             )
                     if native.concrete and native.column is not None:
                         existing = local_columns.setdefault(native.column, native)
                         if existing.creation_counter != native.creation_counter:
                             raise ImproperlyConfigured(
-                                f"{source._meta.label} composes database column {native.column!r} twice"
+                                f"{source._meta.label} composes database column {native.column!r} twice, "
+                                f"from {existing.model._meta.label} and {native.model._meta.label}"
                             )
                     previous = fields.get(native.name)
                     if previous is None:
+                        fields[native.name] = (native, contributor)
+                    elif contributor is not source and previous[1] and issubclass(previous[1], contributor):
                         fields[native.name] = (native, contributor)
                     elif previous[0] is not native:
                         fields[native.name] = (previous[0], source if contributor is source else None)
